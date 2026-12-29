@@ -1,6 +1,7 @@
 # blood-s3
 
 [![CI](https://github.com/danieljohnmorris/blood-s3/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-s3/actions/workflows/ci.yml)
+[![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-s3/?utm_source=github&utm_medium=badge)
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Zero FFI](https://img.shields.io/badge/FFI-zero%20C%2FCRT-brightgreen)](./package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
