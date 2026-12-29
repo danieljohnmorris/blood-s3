@@ -414,3 +414,63 @@ test "Security: Content-Length mismatch, range default limit, HEAD missing CL, i
     assert dt_max.len() == 16
     assert dt_max.starts_with("2262")
 }
+
+test "retry: RetryConfig validation, SlowDown/503 classification, and property backoff bounds" {
+    let base_cfg = S3Config.aws("my-bucket", "us-east-1", Credentials.new("AKIA", "SECRET"))?
+    let with_r = (move base_cfg).with_retry(RetryConfig.default_s3())?
+    assert with_r.retry.max_attempts == 4
+    assert is_retryable_status(503, "SlowDown")
+    assert is_retryable_status(429, "")
+    assert is_retryable_status(500, "InternalError")
+    assert !is_retryable_status(403, "AccessDenied")
+    assert !is_retryable_status(404, "NoSuchKey")
+
+    let bad_zero = S3Config.aws("my-bucket", "us-east-1", Credentials.new("AKIA", "SECRET"))?
+    assert (try { (move bad_zero).with_retry(RetryConfig { max_attempts: 0, base_delay_ms: 100, max_delay_ms: 1000 })? }) is .Err(.InvalidConfig(_))
+
+    verify.property(seed: 202603, trials: 150) { mut t =>
+        let base = t.uint_span(1, 500)
+        let max_d = base + t.uint_span(0, 10_000)
+        let attempt = t.uint_span(1, 12)
+        let seed = t.draw<u64>()
+        let rcfg = RetryConfig { max_attempts: 5, base_delay_ms: base, max_delay_ms: max_d }
+        let d = retry_delay_ms(rcfg, attempt, seed)
+        d <= max_d
+    }
+}
+
+test "property: uri_encode / uri_decode_s3_url round-trip and canonical_query_string permutation invariance" {
+    verify.property(seed: 202604, trials: 120) { mut t =>
+        let chars = ["a", "Z", "0", "-", "_", ".", "~", "/", " ", "+", "%", "!", "@", "="]
+        let n = t.uint_span(1, 20)
+        let raw = ""
+        for _ in 0..n {
+            raw = "$raw${chars[t.pick(14)]}"
+        }
+        let enc = uri_encode(raw, false)
+        match try { uri_decode_s3_url(enc)? } {
+            .Ok(dec) => dec == raw
+            .Err(_) => false
+        }
+    }
+
+    verify.property(seed: 202605, trials: 100) { mut t =>
+        let keys = ["prefix", "delimiter", "max-keys", "list-type", "continuation-token"]
+        let k1 = keys[t.pick(5)]
+        let k2 = keys[t.pick(5)]
+        let v1 = "v${t.uint_span(0, 99)}"
+        let v2 = "v${t.uint_span(0, 99)}"
+        if k1 == k2 {
+            return true
+        }
+        let a: Vec<QueryParam> = [
+            QueryParam { key: k1.clone(), value: v1.clone() },
+            QueryParam { key: k2.clone(), value: v2.clone() },
+        ]
+        let b: Vec<QueryParam> = [
+            QueryParam { key: k2.clone(), value: v2.clone() },
+            QueryParam { key: k1.clone(), value: v1.clone() },
+        ]
+        canonical_query_string(a.view_of()) == canonical_query_string(b.view_of())
+    }
+}

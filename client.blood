@@ -1,5 +1,63 @@
 namespace s3
 
+/// Maximum allowed retry attempts per S3 request.
+pub const MAX_RETRY_ATTEMPTS: u64 = 10
+
+/// Bounded exponential retry policy for transient S3 errors (`429`, `500`, `502`, `503`, `504`, `SlowDown`).
+@derive(Copy, Eq, Show)
+pub struct RetryConfig {
+    /// Total attempts including the initial request (`1` disables retries; capped at `MAX_RETRY_ATTEMPTS`).
+    pub max_attempts: u64 = 1,
+    /// Base backoff delay in milliseconds for attempt 1 -> 2.
+    pub base_delay_ms: u64 = 100,
+    /// Maximum backoff delay ceiling in milliseconds.
+    pub max_delay_ms: u64 = 10_000,
+}
+
+pub fn RetryConfig.none() -> RetryConfig {
+    RetryConfig { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0 }
+}
+
+pub fn RetryConfig.default_s3() -> RetryConfig {
+    RetryConfig { max_attempts: 4, base_delay_ms: 100, max_delay_ms: 5_000 }
+}
+
+/// Returns `true` for transient S3 HTTP statuses / error codes safe to retry with fresh SigV4 signing.
+pub fn is_retryable_status(status: u16, code: str) -> bool {
+    if status == 429 || status == 500 || status == 502 || status == 503 || status == 504 {
+        return true
+    }
+    code == "SlowDown" || code == "ServiceUnavailable" || code == "InternalError" || code == "RequestTimeout"
+}
+
+/// Compute bounded exponential backoff with deterministic full jitter (`0..=max_delay_ms`).
+pub fn retry_delay_ms(rcfg: RetryConfig, attempt: u64, seed: u64) -> u64 {
+    if rcfg.base_delay_ms == 0 || rcfg.max_delay_ms == 0 {
+        return 0
+    }
+    let cap = if rcfg.base_delay_ms > rcfg.max_delay_ms { rcfg.max_delay_ms } else { rcfg.base_delay_ms }
+    let shift = if attempt <= 1 { 0 } else if attempt - 1 > 20 { 20 } else { attempt - 1 }
+    let ceiling = cap
+    for _ in 0..shift {
+        if ceiling >= rcfg.max_delay_ms / 2 {
+            ceiling = rcfg.max_delay_ms
+            break
+        }
+        ceiling = ceiling * 2
+    }
+    if ceiling > rcfg.max_delay_ms {
+        ceiling = rcfg.max_delay_ms
+    }
+    // SplitMix64 deterministic full jitter in [0, ceiling]
+    let x = seed ^ attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let z = x.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    let word = z ^ (z >> 31)
+    let span = ceiling.saturating_add(1)
+    if span == 0 { ceiling } else { word % span }
+}
+
 /// S3 / Cloudflare R2 / MinIO client configuration.
 /// Note: `endpoint` is privileged configuration (treat as trusted operator config, not untrusted user input).
 @derive(Eq, Show)
@@ -15,6 +73,20 @@ pub struct S3Config {
     pub allow_http: bool,
     /// Maximum object body bytes buffered by `get_object` (default 64 MiB).
     pub max_object_bytes: u64,
+    /// Optional retry configuration for transient 429/5xx/SlowDown responses (default: disabled).
+    pub retry: RetryConfig = RetryConfig.none(),
+}
+
+/// Attach a bounded `RetryConfig` to `S3Config` (`max_attempts` validated in `1..=MAX_RETRY_ATTEMPTS`).
+pub fn S3Config.with_retry(move cfg: S3Config, retry: RetryConfig) -> S3Config fails { Error } {
+    if retry.max_attempts == 0 || retry.max_attempts > MAX_RETRY_ATTEMPTS {
+        fail .InvalidConfig("retry.max_attempts must be in 1..=$MAX_RETRY_ATTEMPTS")
+    }
+    if retry.base_delay_ms > retry.max_delay_ms && retry.max_delay_ms > 0 {
+        fail .InvalidConfig("retry.base_delay_ms must not exceed retry.max_delay_ms")
+    }
+    cfg.retry = retry
+    cfg
 }
 
 /// Configure an AWS S3 client (`https://s3.<aws_region>.amazonaws.com`, virtual-hosted style).
@@ -232,25 +304,7 @@ priv fn execute_signed(
     max_response_bytes: u64,
 ) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
     let target = resolve_target(cfg, key)?
-    let amz_dt = format_amz_datetime_checked(now_timestamp())?
     let payload_hash = sha256_hex(body)
-
-    let sign_headers: Vec<HeaderPair> = [HeaderPair { name: "host", value: target.host.clone() }]
-    for h in extra_headers {
-        sign_headers.push(h.clone())
-    }
-
-    let signed = sigv4_sign_request(cfg.creds, SignInput {
-        method: method_str(method)
-        canonical_uri: target.canonical_uri.clone()
-        query: query.clone()
-        headers: sign_headers
-        payload_sha256: payload_hash.clone()
-        aws_region: cfg.aws_region.clone()
-        service: "s3"
-        amz_datetime: amz_dt
-    })?
-
     let q_str = canonical_query_string_checked(query.view_of())?
     let url = if q_str.is_empty() {
         "${target.scheme}://${target.host}${target.canonical_uri}"
@@ -258,30 +312,78 @@ priv fn execute_signed(
         "${target.scheme}://${target.host}${target.canonical_uri}?${q_str}"
     }
 
-    let req = http.ClientRequest.new(method, url).with_max_response_bytes(max_response_bytes)
-    req = req.with_header("x-amz-date", signed.amz_date) catch { e => fail .HttpError("invalid header: $e") }
-    req = req.with_header("x-amz-content-sha256", signed.payload_sha256) catch { e => fail .HttpError("invalid header: $e") }
-    req = req.with_header("authorization", signed.authorization) catch { e => fail .HttpError("invalid header: $e") }
-    if cfg.creds.session_token is .Some(tok) {
-        req = req.with_header("x-amz-security-token", tok) catch { e => fail .HttpError("invalid header: $e") }
-    }
-    for h in extra_headers {
-        req = req.with_header(h.name, h.value) catch { e => fail .HttpError("invalid header '${h.name}': $e") }
-    }
-    if !body.is_empty() {
-        let body_vec = Vec.with_capacity<u8>(body.len())
-        for b in body {
-            body_vec.push(b)
-        }
-        req = req.with_bytes_body(move body_vec)
+    let max_attempts = if cfg.retry.max_attempts == 0 {
+        1
+    } else if cfg.retry.max_attempts > MAX_RETRY_ATTEMPTS {
+        MAX_RETRY_ATTEMPTS
+    } else {
+        cfg.retry.max_attempts
     }
 
-    let resp = http.Client.execute(req) catch { e => fail .HttpError(e.describe()) }
-    if resp.status >= 400 {
-        let req_id = resp.header("x-amz-request-id")
-        fail parse_s3_error(resp.status, resp.bytes(), req_id)
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        attempt += 1
+        let amz_dt = format_amz_datetime_checked(now_timestamp())?
+        let sign_headers: Vec<HeaderPair> = [HeaderPair { name: "host", value: target.host.clone() }]
+        for h in extra_headers {
+            sign_headers.push(h.clone())
+        }
+
+        let signed = sigv4_sign_request(cfg.creds, SignInput {
+            method: method_str(method)
+            canonical_uri: target.canonical_uri.clone()
+            query: query.clone()
+            headers: sign_headers
+            payload_sha256: payload_hash.clone()
+            aws_region: cfg.aws_region.clone()
+            service: "s3"
+            amz_datetime: amz_dt
+        })?
+
+        let req = http.ClientRequest.new(method, url).with_max_response_bytes(max_response_bytes)
+        req = req.with_header("x-amz-date", signed.amz_date) catch { e => fail .HttpError("invalid header: $e") }
+        req = req.with_header("x-amz-content-sha256", signed.payload_sha256) catch { e => fail .HttpError("invalid header: $e") }
+        req = req.with_header("authorization", signed.authorization) catch { e => fail .HttpError("invalid header: $e") }
+        if cfg.creds.session_token is .Some(tok) {
+            req = req.with_header("x-amz-security-token", tok) catch { e => fail .HttpError("invalid header: $e") }
+        }
+        for h in extra_headers {
+            req = req.with_header(h.name, h.value) catch { e => fail .HttpError("invalid header '${h.name}': $e") }
+        }
+        if !body.is_empty() {
+            let body_vec = Vec.with_capacity<u8>(body.len())
+            for b in body {
+                body_vec.push(b)
+            }
+            req = req.with_bytes_body(move body_vec)
+        }
+
+        let resp_res = try { http.Client.execute(req)? }
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status >= 400 {
+                    let req_id = resp.header("x-amz-request-id")
+                    let err = parse_s3_error(resp.status, resp.bytes(), req_id)
+                    let retryable = match err {
+                        .S3Error { status, code, .. } => is_retryable_status(status, code)
+                        _ => is_retryable_status(resp.status, "")
+                    }
+                    if retryable && attempt < max_attempts {
+                        continue
+                    }
+                    fail err
+                }
+                return resp
+            }
+            .Err(e) => {
+                if attempt < max_attempts {
+                    continue
+                }
+                fail .HttpError(e.describe())
+            }
+        }
     }
-    resp
+    fail .HttpError("S3 request exhausted retry budget")
 }
 
 priv fn require_status(resp: http.ClientResponse, expected: u16, op: str) fails { Error } {
