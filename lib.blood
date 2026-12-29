@@ -2,4 +2,4 @@ namespace s3
 
 /// `blood-s3` (`namespace s3`) — Pure-Blood S3 / Cloudflare R2 / MinIO object storage client
 /// with AWS SigV4 signing, presigned URLs, multipart uploads, and zero C/CRT FFI.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"

@@ -26,7 +26,7 @@ Built directly on Blood's `std.crypto` (SHA-256 / HMAC-SHA256), `std.enc` (Base6
 ## Install
 
 ```sh
-blood pkg add github:danieljohnmorris/blood-s3@v0.1.0
+blood pkg add github:danieljohnmorris/blood-s3@v0.1.1
 ```
 
 ## Quick start
