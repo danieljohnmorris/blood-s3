@@ -1,0 +1,295 @@
+namespace s3
+
+test "AWS SigV4 official GET Object test vector matches byte-for-byte" {
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let empty_hash = sha256_hex([])
+    assert empty_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let signed = sigv4_sign_request(creds, SignInput {
+        method: "GET"
+        canonical_uri: "/test.txt"
+        query: []
+        headers: [
+            HeaderPair { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+            HeaderPair { name: "Range", value: "bytes=0-9" },
+        ]
+        payload_sha256: empty_hash
+        aws_region: "us-east-1"
+        service: "s3"
+        amz_datetime: "20130524T000000Z"
+    })?
+
+    assert signed.signed_headers == "host;range;x-amz-content-sha256;x-amz-date"
+    assert signed.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    // L-01: SignedHeaders.Show redacts signature
+    assert !("$signed").contains("f0e8bdb8")
+}
+
+test "AWS SigV4 official Presigned URL test vector, expiry bounds, and H-09/M-01/M-02 input validation" {
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let url = sigv4_presign_url(creds, PresignInput {
+        method: "GET"
+        scheme: "https"
+        host: "examplebucket.s3.amazonaws.com"
+        canonical_uri: "/test.txt"
+        extra_query: []
+        aws_region: "us-east-1"
+        service: "s3"
+        amz_datetime: "20130524T000000Z"
+        expires_secs: 86400
+    })?
+
+    assert url.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+    assert url.starts_with("https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&")
+
+    // Expiry bounds: 0 and > 604800 must fail.
+    assert (try {
+        sigv4_presign_url(creds, PresignInput {
+            method: "GET", scheme: "https", host: "examplebucket.s3.amazonaws.com", canonical_uri: "/test.txt",
+            extra_query: [], aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z", expires_secs: 0,
+        })?
+    }) is .Err(.InvalidExpires(0))
+    assert (try {
+        sigv4_presign_url(creds, PresignInput {
+            method: "GET", scheme: "https", host: "examplebucket.s3.amazonaws.com", canonical_uri: "/test.txt",
+            extra_query: [], aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z", expires_secs: 604_801,
+        })?
+    }) is .Err(.InvalidExpires(604_801))
+
+    // M-02: Reserved X-Amz-* query param in extra_query rejected.
+    assert (try {
+        sigv4_presign_url(creds, PresignInput {
+            method: "GET", scheme: "https", host: "examplebucket.s3.amazonaws.com", canonical_uri: "/test.txt",
+            extra_query: [QueryParam { key: "X-Amz-Expires", value: "999999" }],
+            aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z", expires_secs: 60,
+        })?
+    }) is .Err(.AuthError(_))
+
+    // H-09 + M-01: Invalid service, missing host, or signer-managed header rejected.
+    assert (try {
+        sigv4_sign_request(creds, SignInput {
+            method: "GET", canonical_uri: "/a", query: [],
+            headers: [HeaderPair { name: "host", value: "example.com" }],
+            payload_sha256: "UNSIGNED-PAYLOAD", aws_region: "us-east-1", service: "s3/evil", amz_datetime: "20130524T000000Z",
+        })?
+    }) is .Err(.AuthError(_))
+    assert (try {
+        sigv4_sign_request(creds, SignInput {
+            method: "GET", canonical_uri: "/a", query: [],
+            headers: [HeaderPair { name: "host", value: "example.com" }, HeaderPair { name: "x-amz-date", value: "20130524T000000Z" }],
+            payload_sha256: "UNSIGNED-PAYLOAD", aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z",
+        })?
+    }) is .Err(.AuthError(_))
+}
+
+test "C-01 leading slash key preservation, H-07 strict u64 parsing, M-12 dotted bucket & IP-literal checks" {
+    let creds = Credentials.new("AKIA_PUBLIC", "SUPER_SECRET_KEY_123").with_session_token("TOK_SECRET_456")
+    let rendered = "$creds"
+    assert rendered.contains("AKIA_PUBLIC")
+    assert rendered.contains("[REDACTED]")
+    assert !rendered.contains("SUPER_SECRET_KEY_123")
+    assert !rendered.contains("TOK_SECRET_456")
+
+    // C-01: Leading slash keys MUST NOT collide with non-leading-slash keys!
+    let aws_cfg = S3Config.aws("my-bucket", "us-east-1", creds)?
+    let ts = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+    let u_plain = presign_get(aws_cfg, "foo", 60, ts)?
+    let u_slash = presign_get(aws_cfg, "/foo", 60, ts)?
+    assert u_plain.starts_with("https://my-bucket.s3.us-east-1.amazonaws.com/foo?")
+    assert u_slash.starts_with("https://my-bucket.s3.us-east-1.amazonaws.com//foo?")
+    assert u_plain != u_slash
+
+    // Path-style (R2) also preserves leading slashes!
+    let r2_cfg = S3Config.cloudflare_r2("acct1234", "assets", creds)?
+    let r2_slash = presign_get(r2_cfg, "/foo", 60, ts)?
+    assert r2_slash.starts_with("https://acct1234.r2.cloudflarestorage.com/assets//foo?")
+
+    // H-07: Strict overflow-checked u64 parser (exact u64::MAX vs u64::MAX + 1)
+    assert parse_u64_strict("18446744073709551615")? == std.u64.MAX
+    assert (try { parse_u64_strict("18446744073709551616")? }) is .Err(.InvalidResponse(_))
+    assert (try { parse_u64_strict("42garbage")? }) is .Err(.InvalidResponse(_))
+    assert (try { parse_u64_strict("")? }) is .Err(.InvalidResponse(_))
+
+    // M-12: Dotted bucket rejected in S3Config.aws; IP-literal rejected in virtual-hosted custom config
+    assert (try { S3Config.aws("my.dotted.bucket", "us-east-1", creds)? }) is .Err(.InvalidBucket(_))
+    assert (try { validate_bucket("192.168.1.1")? }) is .Err(.InvalidBucket(_))
+    assert (try {
+        S3Config.custom("http://127.0.0.1:9000", "my-bucket", "us-east-1", creds, EndpointOptions { force_path_style: false, allow_http: true })?
+    }) is .Err(.InvalidConfig(_))
+    let local_cfg = S3Config.custom("http://127.0.0.1:9000", "my-bucket", "us-east-1", creds, EndpointOptions { force_path_style: true, allow_http: true })?
+    assert local_cfg.allow_http
+}
+
+test "H-01, H-02, H-04, H-08, M-06, M-07, M-10: strict XML codecs, HTTP 200 embedded Error, URL decoding, and DeleteResult" {
+    // M-06: ListObjectsV2 with encoding-type=url decodes keys & prefixes while keeping continuation token opaque
+    let list_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>my-bucket</Name>
+  <Prefix>docs%2F</Prefix>
+  <EncodingType>url</EncodingType>
+  <KeyCount>1</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok+opaque%2F123</NextContinuationToken>
+  <Contents>
+    <Key>docs/a+b%2Bc.txt</Key>
+    <LastModified>2026-01-01T00:00:00.000Z</LastModified>
+    <ETag>&quot;abc123&quot;</ETag>
+    <Size>42</Size>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>
+  <CommonPrefixes>
+    <Prefix>docs/sub%20dir/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>
+"""
+    let parsed = parse_list_objects_v2(std.bytes.of_str(list_xml).view_of())?
+    assert parsed.prefix == "docs/"
+    assert parsed.contents[0].key == "docs/a b+c.txt"
+    assert parsed.common_prefixes == ["docs/sub dir/"]
+    assert parsed.next_continuation_token == .Some("tok+opaque%2F123")
+
+    // H-08 + M-07: Wrong root or missing IsTruncated rejected!
+    assert (try { parse_list_objects_v2(std.bytes.of_str("<OtherRoot/>").view_of())? }) is .Err(.XmlError(_))
+    assert (try { parse_list_objects_v2(std.bytes.of_str("<ListBucketResult><Name>b</Name></ListBucketResult>").view_of())? }) is .Err(.XmlError(_))
+
+    // H-01 + H-02: HTTP 200 embedded <Error> in CompleteMultipartUpload or CopyObject MUST fail as S3Error!
+    let emb_err = "<Error><Code>InternalError</Code><Message>retry</Message><RequestId>r-9</RequestId></Error>"
+    assert (try { parse_complete_multipart(std.bytes.of_str(emb_err).view_of())? }) is .Err(.S3Error { code: "InternalError", .. })
+    assert (try { parse_copy_object_result(std.bytes.of_str(emb_err).view_of())? }) is .Err(.S3Error { code: "InternalError", .. })
+
+    // H-04: DeleteResult preserves per-object failures!
+    let del_res_xml = "<DeleteResult><Deleted><Key>ok.txt</Key></Deleted><Error><Key>locked.txt</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+    let del_res = parse_delete_objects_result(std.bytes.of_str(del_res_xml).view_of())?
+    assert del_res.deleted == ["ok.txt"]
+    assert del_res.errors.len() == 1
+    assert del_res.errors[0].key == "locked.txt"
+    assert del_res.errors[0].code == "AccessDenied"
+
+    // M-10: NoSuchKey -> NotFound, while NoSuchBucket stays S3Error!
+    assert parse_s3_error(404, std.bytes.of_str("<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>").view_of()) is .NotFound(_)
+    assert parse_s3_error(404, std.bytes.of_str("<Error><Code>NoSuchBucket</Code><Message>no bucket</Message></Error>").view_of()) is .S3Error { code: "NoSuchBucket", .. }
+}
+
+test "end-to-end S3/R2 client over http.Client.Stub: CRUD, range 206, copy, delete_objects checksum, multipart, and 307 rejection" {
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let cfg = S3Config.cloudflare_r2("acct999", "my-bucket", creds)?
+
+    let put_headers = http.ClientHeaders.new()
+    put_headers.set("etag", "\"etag-put-1\"")?
+
+    let get_headers = http.ClientHeaders.new()
+    get_headers.set("etag", "\"etag-put-1\"")?
+    get_headers.set("content-type", "text/plain")?
+    get_headers.set("content-length", "11")?
+
+    let range_headers = http.ClientHeaders.new()
+    range_headers.set("content-range", "bytes 0-4/11")?
+    range_headers.set("content-length", "5")?
+
+    let list_body = "<ListBucketResult><Name>my-bucket</Name><KeyCount>1</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>hello.txt</Key><ETag>\"etag-put-1\"</ETag><Size>11</Size></Contents></ListBucketResult>"
+    let copy_body = "<CopyObjectResult><ETag>\"copy-etag-1\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>"
+    let del_body = "<DeleteResult><Deleted><Key>a.txt</Key></Deleted></DeleteResult>"
+    let init_mp_body = "<InitiateMultipartUploadResult><Bucket>my-bucket</Bucket><Key>big.bin</Key><UploadId>up-777</UploadId></InitiateMultipartUploadResult>"
+    let done_mp_body = "<CompleteMultipartUploadResult><Location>https://acct999.r2.cloudflarestorage.com/my-bucket/big.bin</Location><Bucket>my-bucket</Bucket><Key>big.bin</Key><ETag>\"mp-final\"</ETag></CompleteMultipartUploadResult>"
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Put, .Exact { path: "/my-bucket/hello.txt" }, 200, put_headers.clone(), []))
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/hello.txt" }, 200, get_headers.clone(), [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]))
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/range.txt" }, 206, range_headers, [104, 101, 108, 108, 111]))
+        .with_route(http.StubRoute.ok(.Head, .Exact { path: "/my-bucket/hello.txt" }, 200, get_headers, []))
+        .with_route(http.StubRoute.ok(.Delete, .Exact { path: "/my-bucket/hello.txt" }, 204, http.ClientHeaders.new(), []))
+        .with_route(http.StubRoute.text(.Put, .Exact { path: "/my-bucket/copied.txt" }, 200, copy_body))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/my-bucket/?delete=" }, 200, del_body))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/my-bucket/" }, 200, list_body))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/my-bucket/big.bin?uploads=" }, 200, init_mp_body))
+        .with_route(http.StubRoute.ok(.Put, .Target { target: "/my-bucket/big.bin?partNumber=1&uploadId=up-777" }, 200, put_headers, []))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/my-bucket/big.bin?uploadId=up-777" }, 200, done_mp_body))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/my-bucket/redirect.txt" }, 307, "<Error><Code>TemporaryRedirect</Code></Error>"))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/my-bucket/missing.txt" }, 404, "<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>"))
+
+    provide { http.Client.Stub(move stub_cfg), std.sys.Host } {
+        assert put_object(cfg, "hello.txt", std.bytes.of_str("hello world").view_of(), "text/plain")?.etag == "\"etag-put-1\""
+        assert get_object(cfg, "hello.txt")?.body.len() == 11
+        assert get_object_range(cfg, "range.txt", 0, 4)?.body.len() == 5
+        assert head_object(cfg, "hello.txt")?.content_length == 11
+        delete_object(cfg, "hello.txt")?
+
+        let copied = copy_object(cfg, CopySource { bucket: "my-bucket", key: "hello.txt" }, "copied.txt")?
+        assert copied.etag == "\"copy-etag-1\""
+
+        // H-03 + H-04: Batch delete sends Base64 x-amz-checksum-sha256 and returns parsed DeleteObjectsResult
+        let del_out = delete_objects(cfg, ["a.txt"])?
+        assert del_out.deleted == ["a.txt"]
+        assert del_out.errors.is_empty()
+
+        let listed = list_objects_v2(cfg, ListOptions.new())?
+        assert listed.contents.len() == 1
+
+        let uid = create_multipart_upload(cfg, "big.bin", "application/octet-stream")?
+        let p1 = upload_part(cfg, "big.bin", uid, 1, [1, 2, 3, 4])?
+        assert complete_multipart_upload(cfg, "big.bin", uid, [p1])?.etag == "\"mp-final\""
+
+        // H-05: HTTP 307 redirect MUST fail as InvalidResponse (never silently succeed!)
+        assert (try { get_object(cfg, "redirect.txt")? }) is .Err(.InvalidResponse(_))
+        // 404 NoSuchKey -> Error.NotFound
+        assert (try { get_object(cfg, "missing.txt")? }) is .Err(.NotFound(_))
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 13
+        // Verify DeleteObjects request (index 6) carried BOTH exact Base64 Content-MD5 and x-amz-checksum-sha256
+        let expected_xml = "<Delete><Object><Key>a.txt</Key></Object></Delete>"
+        let expected_md5 = std.enc.base64_str(std.crypto.md5(std.bytes.of_str(expected_xml).view_of()), .Standard)
+        let expected_sha = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(expected_xml).view_of()), .Standard)
+        assert reqs[6].headers.get("content-md5") == .Some(expected_md5)
+        assert reqs[6].headers.get("x-amz-checksum-sha256") == .Some(expected_sha)
+        for r in reqs {
+            let auth = r.headers.get("authorization") ?? ""
+            assert auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
+        }
+    }
+}
+
+test "R2-02..R2-06: truncated range rejection, raw canonical_uri delimiters, strict authority/port, and multiple XML roots" {
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+    // R2-05: Raw '?' or '#' in canonical_uri rejected in both sign & presign.
+    assert (try {
+        sigv4_presign_url(creds, PresignInput {
+            method: "GET", scheme: "https", host: "example.com", canonical_uri: "/a?evil=1",
+            extra_query: [], aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z", expires_secs: 60,
+        })?
+    }) is .Err(.AuthError(_))
+    assert (try {
+        sigv4_sign_request(creds, SignInput {
+            method: "GET", canonical_uri: "/a#frag", query: [],
+            headers: [HeaderPair { name: "host", value: "example.com" }],
+            payload_sha256: "UNSIGNED-PAYLOAD", aws_region: "us-east-1", service: "s3", amz_datetime: "20130524T000000Z",
+        })?
+    }) is .Err(.AuthError(_))
+
+    // R2-04: Whitespace-padded port & leading-dash DNS label rejected.
+    assert (try { parse_endpoint("https://example.com: 443", false)? }) is .Err(.InvalidConfig(_))
+    assert (try { parse_endpoint("https://-bad.example.com", false)? }) is .Err(.InvalidConfig(_))
+
+    // R2-03: Multiple roots rejected in CompleteMultipartUploadResult & CopyObjectResult.
+    assert (try {
+        parse_copy_object_result(std.bytes.of_str("<CopyObjectResult><ETag>\"a\"</ETag></CopyObjectResult><Extra/>").view_of())?
+    }) is .Err(.XmlError(_))
+
+    // R2-02: Shortened Content-Range BEFORE EOF (requested 0-9, returned 0-4/100) MUST fail!
+    let bad_range_hdrs = http.ClientHeaders.new()
+    bad_range_hdrs.set("content-range", "bytes 0-4/100")?
+    let eof_range_hdrs = http.ClientHeaders.new()
+    eof_range_hdrs.set("content-range", "bytes 0-4/5")?
+    let cfg = S3Config.cloudflare_r2("acct999", "my-bucket", creds)?
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/short.txt" }, 206, bad_range_hdrs, [1, 2, 3, 4, 5]))
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/eof.txt" }, 206, eof_range_hdrs, [1, 2, 3, 4, 5]))
+    provide { http.Client.Stub(move stub_cfg), std.sys.Host } {
+        assert (try { get_object_range(cfg, "short.txt", 0, 9)? }) is .Err(.InvalidResponse(_))
+        // EOF clipping (0-4/5 when requesting 0-9) is valid and succeeds!
+        assert get_object_range(cfg, "eof.txt", 0, 9)?.body.len() == 5
+    }
+}

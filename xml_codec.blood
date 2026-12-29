@@ -1,0 +1,749 @@
+namespace s3
+
+/// Maximum XML tokens processed per S3 XML response.
+pub const MAX_XML_TOKENS: u64 = 200_000
+/// Maximum XML element nesting depth allowed in S3 control-plane responses.
+pub const MAX_XML_DEPTH: u64 = 16
+/// Maximum accumulated byte size of any single XML text field (64 KiB).
+pub const MAX_XML_FIELD_BYTES: u64 = 65_536
+/// Maximum object entries accepted in one `ListObjectsV2` or `DeleteResult` response.
+pub const MAX_XML_LIST_ENTRIES: u64 = 10_000
+
+/// Metadata for a single object returned by `list_objects_v2`.
+@derive(Eq, Show)
+pub struct ObjectMeta {
+    pub key: str,
+    pub last_modified: str,
+    pub etag: str,
+    pub size: u64,
+    pub storage_class: str,
+}
+
+/// Parsed response of S3 `ListObjectsV2`.
+@derive(Eq, Show)
+pub struct ListObjectsResult {
+    pub name: str,
+    pub prefix: str,
+    pub key_count: u64,
+    pub max_keys: u64,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<str>,
+    pub contents: Vec<ObjectMeta>,
+    pub common_prefixes: Vec<str>,
+}
+
+/// Completed part specification for `complete_multipart_upload`.
+@derive(Eq, Show)
+pub struct CompletedPart {
+    pub part_number: u32,
+    pub etag: str,
+}
+
+/// Result of `complete_multipart_upload`.
+@derive(Eq, Show)
+pub struct CompletedMultipart {
+    pub location: str,
+    pub bucket: str,
+    pub key: str,
+    pub etag: str,
+}
+
+/// Result of `copy_object` (`<CopyObjectResult>`).
+@derive(Eq, Show)
+pub struct CopyObjectOutput {
+    pub etag: str,
+    pub last_modified: str,
+}
+
+/// Per-object deletion failure reported inside `<DeleteResult>`.
+@derive(Eq, Show)
+pub struct DeleteObjectError {
+    pub key: str,
+    pub code: str,
+    pub message: str,
+}
+
+/// Parsed response of S3 `DeleteObjects` (`<DeleteResult>`).
+@derive(Eq, Show)
+pub struct DeleteObjectsResult {
+    pub deleted: Vec<str>,
+    pub errors: Vec<DeleteObjectError>,
+}
+
+priv fn make_scanner(data: [u8]) -> xml.Scanner fails { Error } {
+    if data.len() > MAX_XML_RESPONSE_BYTES {
+        fail .ResponseTooLarge(data.len())
+    }
+    let opts = xml.Options {
+        max_token_bytes: 1_048_576
+        max_attributes: 64
+        max_buffer_bytes: MAX_XML_RESPONSE_BYTES
+        reject_duplicate_attrs: true
+    }
+    let s = xml.Scanner.with_options(opts)
+    s.try_push(data) catch { e => fail .XmlError("XML buffer error: $e") }
+    s.finish()
+    s
+}
+
+priv fn token_name_str(t: xml.Token, buf: [u8]) -> str fails { Error } {
+    let raw = t.local(buf)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out.to_str() catch { _ => fail .XmlError("invalid UTF-8 in XML element name") }
+}
+
+priv fn push_field_text(mut acc: std.bytes.Bytes, txt: str) fails { Error } {
+    if acc.len() + txt.len() > MAX_XML_FIELD_BYTES {
+        fail .XmlError("XML text field exceeds MAX_XML_FIELD_BYTES ($MAX_XML_FIELD_BYTES)")
+    }
+    acc.push_str(txt)
+}
+
+priv fn push_field_bytes(mut acc: std.bytes.Bytes, raw: [u8]) fails { Error } {
+    if acc.len() + raw.len() > MAX_XML_FIELD_BYTES {
+        fail .XmlError("XML CDATA field exceeds MAX_XML_FIELD_BYTES ($MAX_XML_FIELD_BYTES)")
+    }
+    acc.push_bytes(raw)
+}
+
+priv fn take_field_str(mut acc: std.bytes.Bytes) -> str fails { Error } {
+    let s = acc.to_str() catch { _ => fail .XmlError("invalid UTF-8 in XML text field") }
+    acc = std.bytes.Bytes.new()
+    s
+}
+
+/// Parse an S3 XML `<Error>` body into `Error.S3Error` (or `Error.NotFound` ONLY for `NoSuchKey`
+/// or bodyless 404). Preserves `NoSuchBucket`, `NoSuchUpload`, and `request_id`.
+pub fn parse_s3_error(status: u16, body: [u8], header_request_id: Option<str> = .None) -> Error {
+    let code = ""
+    let message = ""
+    let request_id = match header_request_id {
+        .Some(h) => h.clone()
+        .None => ""
+    }
+
+    let scan_res = try { make_scanner(body)? }
+    if scan_res is .Ok(s) {
+        let stack: Vec<str> = []
+        let acc = std.bytes.Bytes.new()
+        let tokens: u64 = 0
+        while tokens < MAX_XML_TOKENS {
+            let step_res = try { s.next()? }
+            let .Ok(step) = step_res else { break }
+            tokens += 1
+            match step {
+                .Token { token } => {
+                    let buf = s.buffer()
+                    match token.kind {
+                        .StartTag => {
+                            if stack.len() >= MAX_XML_DEPTH { break }
+                            let nr = try { token_name_str(token, buf)? }
+                            let .Ok(name) = nr else { break }
+                            stack.push(name)
+                            acc = std.bytes.Bytes.new()
+                        }
+                        .EndTag => {
+                            if stack.is_empty() { break }
+                            let top = stack[stack.len() - 1].clone()
+                            if stack.len() == 2 && stack[0] == "Error" {
+                                let vr = try { take_field_str(mut acc)? }
+                                if vr is .Ok(val) {
+                                    if top == "Code" { code = val }
+                                    else if top == "Message" { message = val }
+                                    else if top == "RequestId" && !val.is_empty() { request_id = val }
+                                }
+                            } else {
+                                acc = std.bytes.Bytes.new()
+                            }
+                            let popped = try { stack.pop()? }
+                            if popped is .Err(_) { break }
+                        }
+                        .Text => {
+                            if stack.len() == 2 && stack[0] == "Error" {
+                                let pr = try { push_field_text(mut acc, xml.decode(token.content(buf)))? }
+                                if pr is .Err(_) { break }
+                            }
+                        }
+                        .Cdata => {
+                            if stack.len() == 2 && stack[0] == "Error" {
+                                let pr = try { push_field_bytes(mut acc, token.content(buf))? }
+                                if pr is .Err(_) { break }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Eof => break
+                .NeedMore => break
+            }
+        }
+    }
+
+    if code == "NoSuchKey" || (status == 404 && body.is_empty()) {
+        return .NotFound(if !message.is_empty() { message } else { "object not found (HTTP $status)" })
+    }
+    if status == 412 || code == "PreconditionFailed" {
+        return .PreconditionFailed(if !message.is_empty() { message } else { "precondition failed (HTTP 412)" })
+    }
+    .S3Error {
+        status: status
+        code: if !code.is_empty() { code } else { "Http$status" }
+        message: message
+        request_id: request_id
+    }
+}
+
+/// Helper: check if the root element of an XML document is `<Error>` (for HTTP 200 embedded errors).
+priv fn check_embedded_error(root: str, status: u16, body: [u8]) fails { Error } {
+    if root == "Error" {
+        fail parse_s3_error(status, body)
+    }
+}
+
+/// Parse S3 `ListObjectsV2` XML response (`<ListBucketResult>`).
+/// Validates root element, strict `IsTruncated` boolean, `NextContinuationToken` when truncated,
+/// overflow-checked numeric fields, and `encoding-type=url` decoding.
+pub fn parse_list_objects_v2(body: [u8]) -> ListObjectsResult fails { Error } {
+    let s = make_scanner(body)?
+    let res = ListObjectsResult {
+        name: ""
+        prefix: ""
+        key_count: 0
+        max_keys: 0
+        is_truncated: false
+        next_continuation_token: .None
+        contents: []
+        common_prefixes: []
+    }
+
+    let root = ""
+    let closed_root = false
+    let saw_is_truncated = false
+    let url_encoded = false
+    let stack: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let cur_obj = ObjectMeta { key: "", last_modified: "", etag: "", size: 0, storage_class: "" }
+    let cur_prefix = ""
+    let tokens: u64 = 0
+
+    while true {
+        tokens += 1
+        if tokens > MAX_XML_TOKENS {
+            fail .XmlError("XML token limit exceeded ($MAX_XML_TOKENS)")
+        }
+        let step = s.next() catch { e => fail .XmlError("XML parse error: $e") }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if !root.is_empty() {
+                                fail .XmlError("multiple root elements in ListObjectsV2 XML")
+                            }
+                            check_embedded_error(name, 200, body)?
+                            if name != "ListBucketResult" {
+                                fail .XmlError("expected <ListBucketResult> root, got <$name>")
+                            }
+                            root = name.clone()
+                        }
+                        if stack.len() >= MAX_XML_DEPTH {
+                            fail .XmlError("XML nesting depth exceeds MAX_XML_DEPTH ($MAX_XML_DEPTH)")
+                        }
+                        stack.push(name.clone())
+                        acc = std.bytes.Bytes.new()
+                        if stack.len() == 2 && name == "Contents" {
+                            cur_obj = ObjectMeta { key: "", last_modified: "", etag: "", size: 0, storage_class: "" }
+                        } else if stack.len() == 2 && name == "CommonPrefixes" {
+                            cur_prefix = ""
+                        }
+                    }
+                    .EndTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() || stack[stack.len() - 1] != name {
+                            fail .XmlError("mismatched closing tag </$name>")
+                        }
+                        let depth = stack.len()
+                        let val = take_field_str(mut acc)?
+                        if depth == 1 && name == "ListBucketResult" {
+                            closed_root = true
+                        } else if depth == 2 {
+                            if name == "Name" { res.name = val }
+                            else if name == "Prefix" { res.prefix = val }
+                            else if name == "EncodingType" {
+                                if val.trim() == "url" { url_encoded = true }
+                            } else if name == "KeyCount" {
+                                res.key_count = parse_u64_strict(val)?
+                            } else if name == "MaxKeys" {
+                                res.max_keys = parse_u64_strict(val)?
+                            } else if name == "IsTruncated" {
+                                let t = val.trim()
+                                if t == "true" {
+                                    res.is_truncated = true
+                                    saw_is_truncated = true
+                                } else if t == "false" {
+                                    res.is_truncated = false
+                                    saw_is_truncated = true
+                                } else {
+                                    fail .XmlError("invalid <IsTruncated> boolean '$t'")
+                                }
+                            } else if name == "NextContinuationToken" {
+                                res.next_continuation_token = .Some(val)
+                            } else if name == "Contents" {
+                                if res.contents.len() >= MAX_XML_LIST_ENTRIES {
+                                    fail .XmlError("ListObjectsV2 entries exceed MAX_XML_LIST_ENTRIES")
+                                }
+                                res.contents.push(cur_obj.clone())
+                            } else if name == "CommonPrefixes" {
+                                if !cur_prefix.is_empty() {
+                                    if res.common_prefixes.len() >= MAX_XML_LIST_ENTRIES {
+                                        fail .XmlError("CommonPrefixes exceed MAX_XML_LIST_ENTRIES")
+                                    }
+                                    res.common_prefixes.push(cur_prefix.clone())
+                                }
+                            }
+                        } else if depth == 3 {
+                            let parent = stack[1]
+                            if parent == "Contents" {
+                                if name == "Key" { cur_obj.key = val }
+                                else if name == "LastModified" { cur_obj.last_modified = val }
+                                else if name == "ETag" { cur_obj.etag = val }
+                                else if name == "Size" { cur_obj.size = parse_u64_strict(val)? }
+                                else if name == "StorageClass" { cur_obj.storage_class = val }
+                            } else if parent == "CommonPrefixes" && name == "Prefix" {
+                                cur_prefix = val
+                            }
+                        }
+                        let _ = stack.pop() catch { _ => fail .XmlError("unbalanced XML tag stack") }
+                    }
+                    .Text => {
+                        if stack.len() == 2 || stack.len() == 3 {
+                            push_field_text(mut acc, xml.decode(token.content(buf)))?
+                        }
+                    }
+                    .Cdata => {
+                        if stack.len() == 2 || stack.len() == 3 {
+                            push_field_bytes(mut acc, token.content(buf))?
+                        }
+                    }
+                    .EmptyTag => {
+                        if stack.is_empty() && !root.is_empty() {
+                            fail .XmlError("multiple root elements in ListObjectsV2 XML")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => break
+            .NeedMore => fail .XmlError("unexpected truncated XML in ListObjectsV2")
+        }
+    }
+
+    if !closed_root {
+        fail .XmlError("incomplete <ListBucketResult> XML document")
+    }
+    if !saw_is_truncated {
+        fail .XmlError("missing required <IsTruncated> in ListBucketResult")
+    }
+    if res.is_truncated {
+        let tok = res.next_continuation_token ?? ""
+        if tok.is_empty() {
+            fail .XmlError("truncated ListBucketResult missing <NextContinuationToken>")
+        }
+    }
+    if url_encoded {
+        if !res.prefix.is_empty() {
+            res.prefix = uri_decode_s3_url(res.prefix)?
+        }
+        for i in 0..res.contents.len() {
+            res.contents[i].key = uri_decode_s3_url(res.contents[i].key)?
+        }
+        for i in 0..res.common_prefixes.len() {
+            res.common_prefixes[i] = uri_decode_s3_url(res.common_prefixes[i])?
+        }
+    }
+    res
+}
+
+/// Parse `<InitiateMultipartUploadResult>` XML to extract `<UploadId>` (validates root & embedded errors).
+pub fn parse_initiate_multipart(body: [u8]) -> str fails { Error } {
+    let s = make_scanner(body)?
+    let root = ""
+    let closed_root = false
+    let stack: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let upload_id = ""
+    let tokens: u64 = 0
+    while true {
+        tokens += 1
+        if tokens > MAX_XML_TOKENS {
+            fail .XmlError("XML token limit exceeded")
+        }
+        let step = s.next() catch { e => fail .XmlError("XML parse error: $e") }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if !root.is_empty() {
+                                fail .XmlError("multiple root elements in InitiateMultipartUploadResult")
+                            }
+                            check_embedded_error(name, 200, body)?
+                            if name != "InitiateMultipartUploadResult" {
+                                fail .XmlError("expected <InitiateMultipartUploadResult>, got <$name>")
+                            }
+                            root = name.clone()
+                        }
+                        if stack.len() >= MAX_XML_DEPTH { fail .XmlError("XML nesting too deep") }
+                        stack.push(name)
+                        if stack.len() == 2 { acc = std.bytes.Bytes.new() }
+                    }
+                    .EndTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() || stack[stack.len() - 1] != name {
+                            fail .XmlError("mismatched closing tag </$name>")
+                        }
+                        let val = take_field_str(mut acc)?
+                        if stack.len() == 1 && name == "InitiateMultipartUploadResult" {
+                            closed_root = true
+                        } else if stack.len() == 2 && name == "UploadId" {
+                            upload_id = val
+                        }
+                        let _ = stack.pop() catch { _ => fail .XmlError("unbalanced XML tag stack") }
+                    }
+                    .Text => {
+                        if stack.len() == 2 { push_field_text(mut acc, xml.decode(token.content(buf)))? }
+                    }
+                    .Cdata => {
+                        if stack.len() == 2 { push_field_bytes(mut acc, token.content(buf))? }
+                    }
+                    .EmptyTag => {
+                        if stack.is_empty() && !root.is_empty() {
+                            fail .XmlError("multiple root elements in InitiateMultipartUploadResult")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => break
+            .NeedMore => fail .XmlError("unexpected truncated XML in InitiateMultipartUploadResult")
+        }
+    }
+    if !closed_root || root.is_empty() || upload_id.is_empty() {
+        fail .XmlError("invalid or incomplete <InitiateMultipartUploadResult> (missing <UploadId>)")
+    }
+    upload_id
+}
+
+/// Parse `<CompleteMultipartUploadResult>` XML.
+/// Detects HTTP 200 embedded `<Error>` documents and requires a valid root and non-empty `<ETag>`.
+pub fn parse_complete_multipart(body: [u8]) -> CompletedMultipart fails { Error } {
+    let s = make_scanner(body)?
+    let out = CompletedMultipart { location: "", bucket: "", key: "", etag: "" }
+    let saw_root = false
+    let closed_root = false
+    let stack: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let tokens: u64 = 0
+    while true {
+        tokens += 1
+        if tokens > MAX_XML_TOKENS {
+            fail .XmlError("XML token limit exceeded")
+        }
+        let step = s.next() catch { e => fail .XmlError("XML parse error: $e") }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if saw_root {
+                                fail .XmlError("multiple root elements in CompleteMultipartUploadResult")
+                            }
+                            check_embedded_error(name, 200, body)?
+                            if name != "CompleteMultipartUploadResult" {
+                                fail .XmlError("expected <CompleteMultipartUploadResult>, got <$name>")
+                            }
+                            saw_root = true
+                        }
+                        if stack.len() >= MAX_XML_DEPTH { fail .XmlError("XML nesting too deep") }
+                        stack.push(name)
+                        if stack.len() == 2 { acc = std.bytes.Bytes.new() }
+                    }
+                    .EndTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() || stack[stack.len() - 1] != name {
+                            fail .XmlError("mismatched closing tag </$name>")
+                        }
+                        let val = take_field_str(mut acc)?
+                        if stack.len() == 1 && name == "CompleteMultipartUploadResult" {
+                            closed_root = true
+                        } else if stack.len() == 2 {
+                            if name == "Location" { out.location = val }
+                            else if name == "Bucket" { out.bucket = val }
+                            else if name == "Key" { out.key = val }
+                            else if name == "ETag" { out.etag = val }
+                        }
+                        let _ = stack.pop() catch { _ => fail .XmlError("unbalanced XML tag stack") }
+                    }
+                    .Text => {
+                        if stack.len() == 2 { push_field_text(mut acc, xml.decode(token.content(buf)))? }
+                    }
+                    .Cdata => {
+                        if stack.len() == 2 { push_field_bytes(mut acc, token.content(buf))? }
+                    }
+                    .EmptyTag => {
+                        if stack.is_empty() && saw_root {
+                            fail .XmlError("multiple root elements in CompleteMultipartUploadResult")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => break
+            .NeedMore => fail .XmlError("unexpected truncated XML in CompleteMultipartUploadResult")
+        }
+    }
+    if !closed_root || out.etag.is_empty() {
+        fail .XmlError("invalid or incomplete <CompleteMultipartUploadResult> (missing <ETag>)")
+    }
+    out
+}
+
+/// Parse `<CopyObjectResult>` XML (detects HTTP 200 embedded `<Error>` documents and requires non-empty `<ETag>`).
+pub fn parse_copy_object_result(body: [u8]) -> CopyObjectOutput fails { Error } {
+    let s = make_scanner(body)?
+    let out = CopyObjectOutput { etag: "", last_modified: "" }
+    let saw_root = false
+    let closed_root = false
+    let stack: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let tokens: u64 = 0
+    while true {
+        tokens += 1
+        if tokens > MAX_XML_TOKENS {
+            fail .XmlError("XML token limit exceeded")
+        }
+        let step = s.next() catch { e => fail .XmlError("XML parse error: $e") }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if saw_root {
+                                fail .XmlError("multiple root elements in CopyObjectResult")
+                            }
+                            check_embedded_error(name, 200, body)?
+                            if name != "CopyObjectResult" {
+                                fail .XmlError("expected <CopyObjectResult>, got <$name>")
+                            }
+                            saw_root = true
+                        }
+                        if stack.len() >= MAX_XML_DEPTH { fail .XmlError("XML nesting too deep") }
+                        stack.push(name)
+                        if stack.len() == 2 { acc = std.bytes.Bytes.new() }
+                    }
+                    .EndTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() || stack[stack.len() - 1] != name {
+                            fail .XmlError("mismatched closing tag </$name>")
+                        }
+                        let val = take_field_str(mut acc)?
+                        if stack.len() == 1 && name == "CopyObjectResult" {
+                            closed_root = true
+                        } else if stack.len() == 2 {
+                            if name == "ETag" { out.etag = val }
+                            else if name == "LastModified" { out.last_modified = val }
+                        }
+                        let _ = stack.pop() catch { _ => fail .XmlError("unbalanced XML tag stack") }
+                    }
+                    .Text => {
+                        if stack.len() == 2 { push_field_text(mut acc, xml.decode(token.content(buf)))? }
+                    }
+                    .Cdata => {
+                        if stack.len() == 2 { push_field_bytes(mut acc, token.content(buf))? }
+                    }
+                    .EmptyTag => {
+                        if stack.is_empty() && saw_root {
+                            fail .XmlError("multiple root elements in CopyObjectResult")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => break
+            .NeedMore => fail .XmlError("unexpected truncated XML in CopyObjectResult")
+        }
+    }
+    if !closed_root || out.etag.is_empty() {
+        fail .XmlError("invalid or incomplete <CopyObjectResult> (missing <ETag>)")
+    }
+    out
+}
+
+/// Parse `<DeleteResult>` XML so per-object deletion failures are NEVER silently discarded.
+pub fn parse_delete_objects_result(body: [u8]) -> DeleteObjectsResult fails { Error } {
+    let s = make_scanner(body)?
+    let out = DeleteObjectsResult { deleted: [], errors: [] }
+    let saw_root = false
+    let closed_root = false
+    let stack: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let cur_deleted_key = ""
+    let cur_err = DeleteObjectError { key: "", code: "", message: "" }
+    let tokens: u64 = 0
+    while true {
+        tokens += 1
+        if tokens > MAX_XML_TOKENS {
+            fail .XmlError("XML token limit exceeded")
+        }
+        let step = s.next() catch { e => fail .XmlError("XML parse error: $e") }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if saw_root {
+                                fail .XmlError("multiple root elements in DeleteResult")
+                            }
+                            check_embedded_error(name, 200, body)?
+                            if name != "DeleteResult" {
+                                fail .XmlError("expected <DeleteResult>, got <$name>")
+                            }
+                            saw_root = true
+                        }
+                        if stack.len() >= MAX_XML_DEPTH { fail .XmlError("XML nesting too deep") }
+                        stack.push(name.clone())
+                        if stack.len() == 3 { acc = std.bytes.Bytes.new() }
+                        if stack.len() == 2 && name == "Deleted" {
+                            cur_deleted_key = ""
+                        } else if stack.len() == 2 && name == "Error" {
+                            cur_err = DeleteObjectError { key: "", code: "", message: "" }
+                        }
+                    }
+                    .EndTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() || stack[stack.len() - 1] != name {
+                            fail .XmlError("mismatched closing tag </$name>")
+                        }
+                        let depth = stack.len()
+                        let val = if depth == 3 { take_field_str(mut acc)? } else { "" }
+                        if depth == 1 && name == "DeleteResult" {
+                            closed_root = true
+                        } else if depth == 2 && name == "Deleted" {
+                            if !cur_deleted_key.is_empty() {
+                                if out.deleted.len() >= MAX_XML_LIST_ENTRIES {
+                                    fail .XmlError("DeleteResult entries exceed MAX_XML_LIST_ENTRIES")
+                                }
+                                out.deleted.push(cur_deleted_key.clone())
+                            }
+                        } else if depth == 2 && name == "Error" {
+                            if out.errors.len() >= MAX_XML_LIST_ENTRIES {
+                                fail .XmlError("DeleteResult error entries exceed MAX_XML_LIST_ENTRIES")
+                            }
+                            out.errors.push(cur_err.clone())
+                        } else if depth == 3 {
+                            let parent = stack[1]
+                            if parent == "Deleted" && name == "Key" {
+                                cur_deleted_key = val
+                            } else if parent == "Error" {
+                                if name == "Key" { cur_err.key = val }
+                                else if name == "Code" { cur_err.code = val }
+                                else if name == "Message" { cur_err.message = val }
+                            }
+                        }
+                        let _ = stack.pop() catch { _ => fail .XmlError("unbalanced XML tag stack") }
+                    }
+                    .Text => {
+                        if stack.len() == 3 { push_field_text(mut acc, xml.decode(token.content(buf)))? }
+                    }
+                    .Cdata => {
+                        if stack.len() == 3 { push_field_bytes(mut acc, token.content(buf))? }
+                    }
+                    .EmptyTag => {
+                        let name = token_name_str(token, buf)?
+                        if stack.is_empty() {
+                            if saw_root {
+                                fail .XmlError("multiple root elements in DeleteResult")
+                            }
+                            if name != "DeleteResult" {
+                                fail .XmlError("expected <DeleteResult>, got <$name/>")
+                            }
+                            saw_root = true
+                            closed_root = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Eof => break
+            .NeedMore => fail .XmlError("unexpected truncated XML in DeleteResult")
+        }
+    }
+    if !closed_root {
+        fail .XmlError("incomplete <DeleteResult> XML document")
+    }
+    out
+}
+
+/// Build `<CompleteMultipartUpload>` XML body, validating part numbers (`1..=10000`, strictly ascending),
+/// XML 1.0 representability, and XML-escaping ETags.
+pub fn build_complete_multipart_xml(parts: [CompletedPart]) -> str fails { Error } {
+    if parts.is_empty() {
+        fail .InvalidMultipart("complete_multipart_upload requires at least 1 part")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<CompleteMultipartUpload>")
+    let prev_part: u32 = 0
+    for p in parts {
+        if p.part_number == 0 || p.part_number > MAX_PART_NUMBER {
+            fail .InvalidMultipart("part_number ${p.part_number} must be in 1..=$MAX_PART_NUMBER")
+        }
+        if p.part_number <= prev_part {
+            fail .InvalidMultipart("parts must be in strictly ascending part_number order")
+        }
+        if p.etag.is_empty() || p.etag.len() > 256 {
+            fail .InvalidMultipart("part ${p.part_number} etag must be 1..=256 bytes")
+        }
+        validate_xml10_text("etag", p.etag)?
+        prev_part = p.part_number
+        out.push_str("<Part><PartNumber>")
+        out.push_str("${p.part_number}")
+        out.push_str("</PartNumber><ETag>")
+        xml.escape_text(mut out, p.etag)
+        out.push_str("</ETag></Part>")
+    }
+    out.push_str("</CompleteMultipartUpload>")
+    out.to_str() catch { _ => fail .XmlError("invalid UTF-8 in CompleteMultipartUpload XML") }
+}
+
+/// Build `<Delete>` XML body for S3 batch `DeleteObjects` (`1..=1000` keys, XML 1.0 validated & escaped).
+/// Emits `<Object>` entries before `<Quiet>` per the AWS DeleteObjects XML schema.
+pub fn build_delete_objects_xml(keys: [str], quiet: bool) -> str fails { Error } {
+    if keys.is_empty() || keys.len() > MAX_DELETE_BATCH {
+        fail .InvalidKey("delete_objects requires 1..=$MAX_DELETE_BATCH keys")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<Delete>")
+    for k in keys {
+        validate_key(k)?
+        validate_xml10_text("key", k)?
+        out.push_str("<Object><Key>")
+        xml.escape_text(mut out, k)
+        out.push_str("</Key></Object>")
+    }
+    if quiet {
+        out.push_str("<Quiet>true</Quiet>")
+    }
+    out.push_str("</Delete>")
+    out.to_str() catch { _ => fail .XmlError("invalid UTF-8 in DeleteObjects XML") }
+}

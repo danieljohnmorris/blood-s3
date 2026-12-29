@@ -1,0 +1,677 @@
+namespace s3
+
+/// S3 / Cloudflare R2 / MinIO client configuration.
+/// Note: `endpoint` is privileged configuration (treat as trusted operator config, not untrusted user input).
+@derive(Eq, Show)
+pub struct S3Config {
+    pub endpoint: str,
+    pub bucket: str,
+    pub aws_region: str,
+    pub creds: Credentials,
+    /// When `true`, uses `https://endpoint/<bucket>/<key>` (required for R2, MinIO, localhost, dotted buckets).
+    /// When `false`, uses virtual-hosted style `https://<bucket>.endpoint/<key>`.
+    pub force_path_style: bool,
+    /// Must be explicitly set `true` to allow plaintext `http://` endpoints (e.g. local MinIO).
+    pub allow_http: bool,
+    /// Maximum object body bytes buffered by `get_object` (default 64 MiB).
+    pub max_object_bytes: u64,
+}
+
+/// Configure an AWS S3 client (`https://s3.<aws_region>.amazonaws.com`, virtual-hosted style).
+/// Rejects dotted bucket names (which fail AWS HTTPS wildcard TLS verification in virtual-hosted mode);
+/// use `S3Config.custom` with `force_path_style: true` for dotted legacy buckets.
+pub fn S3Config.aws(bucket: str, aws_region: str, creds: Credentials) -> S3Config fails { Error } {
+    validate_bucket(bucket)?
+    if bucket.contains(".") {
+        fail .InvalidBucket("dotted bucket name '$bucket' is incompatible with AWS virtual-hosted HTTPS TLS; use S3Config.custom with force_path_style = true")
+    }
+    validate_region(aws_region)?
+    S3Config {
+        endpoint: "https://s3.${aws_region}.amazonaws.com"
+        bucket: bucket.clone()
+        aws_region: aws_region.clone()
+        creds: creds.clone()
+        force_path_style: false
+        allow_http: false
+        max_object_bytes: DEFAULT_MAX_OBJECT_BYTES
+    }
+}
+
+/// Configure a Cloudflare R2 client (`https://<account_id>.r2.cloudflarestorage.com`, aws_region `"auto"`, path-style).
+pub fn S3Config.cloudflare_r2(account_id: str, bucket: str, creds: Credentials) -> S3Config fails { Error } {
+    validate_bucket(bucket)?
+    if account_id.is_empty() || account_id.len() > 64 {
+        fail .InvalidConfig("account_id must be 1..=64 bytes")
+    }
+    for i in 0..account_id.len() {
+        let b = account_id.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok {
+            fail .InvalidConfig("account_id must contain only lowercase ASCII letters, digits, or '-'")
+        }
+    }
+    S3Config {
+        endpoint: "https://${account_id}.r2.cloudflarestorage.com"
+        bucket: bucket.clone()
+        aws_region: "auto"
+        creds: creds.clone()
+        force_path_style: true
+        allow_http: false
+        max_object_bytes: DEFAULT_MAX_OBJECT_BYTES
+    }
+}
+
+/// Addressing and transport options for custom S3-compatible endpoints.
+@derive(Copy, Eq, Show)
+pub struct EndpointOptions {
+    pub force_path_style: bool,
+    pub allow_http: bool,
+}
+
+/// Configure a custom S3-compatible endpoint (MinIO, Tigris, Backblaze B2, GCS, LocalStack).
+pub fn S3Config.custom(
+    endpoint: str,
+    bucket: str,
+    aws_region: str,
+    creds: Credentials,
+    opts: EndpointOptions,
+) -> S3Config fails { Error } {
+    validate_bucket(bucket)?
+    validate_region(aws_region)?
+    let ep = parse_endpoint(endpoint, opts.allow_http)?
+    if !opts.force_path_style && ep.is_ip_literal {
+        fail .InvalidConfig("virtual-hosted addressing cannot be used with an IP-literal endpoint; set force_path_style = true")
+    }
+    if !opts.force_path_style && bucket.contains(".") && ep.scheme == "https" {
+        fail .InvalidBucket("dotted bucket name '$bucket' is incompatible with virtual-hosted HTTPS TLS; set force_path_style = true")
+    }
+    S3Config {
+        endpoint: endpoint.clone()
+        bucket: bucket.clone()
+        aws_region: aws_region.clone()
+        creds: creds.clone()
+        force_path_style: opts.force_path_style
+        allow_http: opts.allow_http
+        max_object_bytes: DEFAULT_MAX_OBJECT_BYTES
+    }
+}
+
+/// Options for `list_objects_v2`.
+@derive(Eq, Show)
+pub struct ListOptions {
+    pub prefix: Option<str>,
+    pub delimiter: Option<str>,
+    pub continuation_token: Option<str>,
+    pub max_keys: Option<u32>,
+}
+
+pub fn ListOptions.new() -> ListOptions {
+    ListOptions {
+        prefix: .None
+        delimiter: .None
+        continuation_token: .None
+        max_keys: .None
+    }
+}
+
+/// Output of `get_object` / `get_object_range` (custom `Show` redacts raw body bytes).
+@derive(Eq)
+pub struct GetObjectOutput {
+    pub body: Vec<u8>,
+    pub etag: Option<str>,
+    pub content_type: Option<str>,
+    pub content_length: u64,
+    pub last_modified: Option<str>,
+}
+
+impl std.Show for GetObjectOutput {
+    fn show(g: GetObjectOutput, mut out: str) {
+        out.push("GetObjectOutput { body_len: ${g.body.len()}, content_length: ${g.content_length} }")
+    }
+}
+
+/// Output of `head_object`.
+@derive(Eq, Show)
+pub struct HeadObjectOutput {
+    pub etag: Option<str>,
+    pub content_type: Option<str>,
+    pub content_length: u64,
+    pub last_modified: Option<str>,
+}
+
+/// Output of `put_object`.
+@derive(Eq, Show)
+pub struct PutObjectOutput {
+    pub etag: str,
+}
+
+/// Source bucket and key for `copy_object`.
+@derive(Eq, Show)
+pub struct CopySource {
+    pub bucket: str,
+    pub key: str,
+}
+
+/// Resolved host + canonical URI for a bucket/key request.
+priv struct TargetUrl {
+    pub scheme: str,
+    pub host: str,
+    pub canonical_uri: str,
+}
+
+priv fn resolve_target(cfg: S3Config, key: Option<str>) -> TargetUrl fails { Error } {
+    validate_bucket(cfg.bucket)?
+    validate_region(cfg.aws_region)?
+    let ep = parse_endpoint(cfg.endpoint, cfg.allow_http)?
+    if !cfg.force_path_style && ep.is_ip_literal {
+        fail .InvalidConfig("virtual-hosted addressing cannot be used with an IP-literal endpoint")
+    }
+    if !cfg.force_path_style && cfg.bucket.contains(".") && ep.scheme == "https" {
+        fail .InvalidBucket("dotted bucket name '${cfg.bucket}' is incompatible with virtual-hosted HTTPS TLS; set force_path_style = true")
+    }
+
+    let host = if cfg.force_path_style {
+        ep.host.clone()
+    } else {
+        "${cfg.bucket}.${ep.host}"
+    }
+
+    let uri = std.bytes.Bytes.new()
+    if !ep.base_path.is_empty() {
+        uri.push_str(ep.base_path)
+    }
+    if cfg.force_path_style {
+        uri.push_byte(47) // '/'
+        uri.push_str(uri_encode(cfg.bucket, true))
+    }
+    match key {
+        .Some(k) => {
+            validate_key(k)?
+            // C-01: Always emit the separator '/' unconditionally so leading slashes in `k`
+            // are preserved as distinct object-key bytes (e.g. "/foo" -> "//foo").
+            uri.push_byte(47)
+            uri.push_str(uri_encode(k, false))
+        }
+        .None => {
+            uri.push_byte(47)
+        }
+    }
+    let canonical_uri = uri.to_str() catch { _ => fail .InvalidConfig("invalid UTF-8 in canonical URI") }
+    TargetUrl { scheme: ep.scheme, host: host, canonical_uri: canonical_uri }
+}
+
+priv fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn now_timestamp() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.time.Timestamp { ns: std.time.wall_ns() }
+}
+
+priv fn execute_signed(
+    cfg: S3Config,
+    method: http.Method,
+    key: Option<str>,
+    query: Vec<QueryParam>,
+    extra_headers: Vec<HeaderPair>,
+    body: [u8],
+    max_response_bytes: u64,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let target = resolve_target(cfg, key)?
+    let amz_dt = format_amz_datetime(now_timestamp())
+    let payload_hash = sha256_hex(body)
+
+    let sign_headers: Vec<HeaderPair> = [HeaderPair { name: "host", value: target.host.clone() }]
+    for h in extra_headers {
+        sign_headers.push(h.clone())
+    }
+
+    let signed = sigv4_sign_request(cfg.creds, SignInput {
+        method: method_str(method)
+        canonical_uri: target.canonical_uri.clone()
+        query: query.clone()
+        headers: sign_headers
+        payload_sha256: payload_hash.clone()
+        aws_region: cfg.aws_region.clone()
+        service: "s3"
+        amz_datetime: amz_dt
+    })?
+
+    let q_str = canonical_query_string_checked(query.view_of())?
+    let url = if q_str.is_empty() {
+        "${target.scheme}://${target.host}${target.canonical_uri}"
+    } else {
+        "${target.scheme}://${target.host}${target.canonical_uri}?${q_str}"
+    }
+
+    let req = http.ClientRequest.new(method, url).with_max_response_bytes(max_response_bytes)
+    req = req.with_header("x-amz-date", signed.amz_date) catch { e => fail .HttpError("invalid header: $e") }
+    req = req.with_header("x-amz-content-sha256", signed.payload_sha256) catch { e => fail .HttpError("invalid header: $e") }
+    req = req.with_header("authorization", signed.authorization) catch { e => fail .HttpError("invalid header: $e") }
+    if cfg.creds.session_token is .Some(tok) {
+        req = req.with_header("x-amz-security-token", tok) catch { e => fail .HttpError("invalid header: $e") }
+    }
+    for h in extra_headers {
+        req = req.with_header(h.name, h.value) catch { e => fail .HttpError("invalid header '${h.name}': $e") }
+    }
+    if !body.is_empty() {
+        let body_vec = Vec.with_capacity<u8>(body.len())
+        for b in body {
+            body_vec.push(b)
+        }
+        req = req.with_bytes_body(move body_vec)
+    }
+
+    let resp = http.Client.execute(req) catch { e => fail .HttpError(e.describe()) }
+    if resp.status >= 400 {
+        let req_id = resp.header("x-amz-request-id")
+        fail parse_s3_error(resp.status, resp.bytes(), req_id)
+    }
+    resp
+}
+
+priv fn require_status(resp: http.ClientResponse, expected: u16, op: str) fails { Error } {
+    if resp.status != expected {
+        fail .InvalidResponse("$op expected HTTP $expected, got HTTP ${resp.status}")
+    }
+}
+
+/// Download an object in full (`GET /<key>`, requires HTTP 200).
+pub fn get_object(cfg: S3Config, key: str) -> GetObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    let limit = if cfg.max_object_bytes > 0 { cfg.max_object_bytes } else { DEFAULT_MAX_OBJECT_BYTES }
+    let resp = execute_signed(cfg, .Get, .Some(key.clone()), [], [], [], limit)?
+    require_status(resp, 200, "get_object")?
+    let cl = match resp.header("content-length") {
+        .Some(s) => parse_u64_strict(s)?
+        .None => resp.body.len()
+    }
+    GetObjectOutput {
+        body: resp.body.clone()
+        etag: resp.header("etag")
+        content_type: resp.header("content-type")
+        content_length: cl
+        last_modified: resp.header("last-modified")
+    }
+}
+
+/// Parse and verify `Content-Range: bytes <start>-<end>/<total>` for a range response.
+priv fn verify_content_range(header_val: str, expected_start: u64, requested_end: u64, body_len: u64) fails { Error } {
+    let trimmed = header_val.trim()
+    if !trimmed.starts_with("bytes ") {
+        fail .InvalidResponse("unexpected Content-Range '$trimmed'")
+    }
+    let rest = trimmed[6..trimmed.len()].clone()
+    let slash_idx: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == 47 { slash_idx = .Some(i); break }
+    }
+    let .Some(si) = slash_idx else { fail .InvalidResponse("missing '/' in Content-Range '$trimmed'") }
+    let range_part = rest[0..si].clone()
+    let total_part = rest[(si + 1)..rest.len()].clone()
+    let dash_idx: Option<u64> = .None
+    for i in 0..range_part.len() {
+        if range_part.byte(i) == 45 { dash_idx = .Some(i); break }
+    }
+    let .Some(di) = dash_idx else { fail .InvalidResponse("missing '-' in Content-Range '$trimmed'") }
+    let actual_start = parse_u64_strict(range_part[0..di].clone())?
+    let actual_end = parse_u64_strict(range_part[(di + 1)..range_part.len()].clone())?
+    if actual_start != expected_start || actual_end < actual_start || actual_end > requested_end {
+        fail .InvalidResponse("Content-Range '$trimmed' does not match requested bytes=$expected_start-$requested_end")
+    }
+    if total_part != "*" {
+        let total = parse_u64_strict(total_part)?
+        if actual_end >= total {
+            fail .InvalidResponse("Content-Range end ($actual_end) >= total ($total)")
+        }
+        // A shortened range (actual_end < requested_end) is only valid when clipped at EOF!
+        if actual_end < requested_end && actual_end + 1 != total {
+            fail .InvalidResponse("Content-Range '$trimmed' returned truncated range before EOF")
+        }
+    } else if actual_end < requested_end {
+        fail .InvalidResponse("Content-Range '$trimmed' returned shortened range with unknown total '*'")
+    }
+    let expected_len = (actual_end - actual_start) + 1
+    if body_len != expected_len {
+        fail .InvalidResponse("range body length ($body_len) does not match Content-Range ($expected_len)")
+    }
+}
+
+/// Download an inclusive byte range (`Range: bytes=<start>-<end>`, requires HTTP 206 and valid `Content-Range`).
+pub fn get_object_range(
+    cfg: S3Config,
+    key: str,
+    start: u64,
+    end: u64,
+) -> GetObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    if start > end {
+        fail .InvalidRange("range start ($start) must be <= end ($end)")
+    }
+    let span = end - start
+    if span == std.u64.MAX {
+        fail .InvalidRange("range length overflows u64")
+    }
+    let max_len = span + 1
+    let cap = if cfg.max_object_bytes > 0 && max_len > cfg.max_object_bytes {
+        fail .ResponseTooLarge(max_len)
+    } else {
+        max_len
+    }
+    let resp = execute_signed(
+        cfg,
+        .Get,
+        .Some(key.clone()),
+        [],
+        [HeaderPair { name: "range", value: "bytes=$start-$end" }],
+        [],
+        cap,
+    )?
+    require_status(resp, 206, "get_object_range")?
+    let .Some(cr) = resp.header("content-range") else {
+        fail .InvalidResponse("get_object_range missing Content-Range header")
+    }
+    verify_content_range(cr, start, end, resp.body.len())?
+    let cl = match resp.header("content-length") {
+        .Some(s) => parse_u64_strict(s)?
+        .None => resp.body.len()
+    }
+    GetObjectOutput {
+        body: resp.body.clone()
+        etag: resp.header("etag")
+        content_type: resp.header("content-type")
+        content_length: cl
+        last_modified: resp.header("last-modified")
+    }
+}
+
+/// Fetch object metadata without downloading the body (`HEAD /<key>`, requires HTTP 200).
+pub fn head_object(cfg: S3Config, key: str) -> HeadObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    let resp = execute_signed(cfg, .Head, .Some(key.clone()), [], [], [], MAX_XML_RESPONSE_BYTES)?
+    require_status(resp, 200, "head_object")?
+    let cl = match resp.header("content-length") {
+        .Some(s) => parse_u64_strict(s)?
+        .None => 0
+    }
+    HeadObjectOutput {
+        etag: resp.header("etag")
+        content_type: resp.header("content-type")
+        content_length: cl
+        last_modified: resp.header("last-modified")
+    }
+}
+
+/// Upload an object (`PUT /<key>`, requires HTTP 200 and non-empty `ETag`).
+pub fn put_object(
+    cfg: S3Config,
+    key: str,
+    body: [u8],
+    content_type: str,
+) -> PutObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_no_crlf("content_type", content_type)?
+    let hdrs: Vec<HeaderPair> = if content_type.is_empty() {
+        []
+    } else {
+        [HeaderPair { name: "content-type", value: content_type.clone() }]
+    }
+    let resp = execute_signed(cfg, .Put, .Some(key.clone()), [], hdrs, body, MAX_XML_RESPONSE_BYTES)?
+    require_status(resp, 200, "put_object")?
+    let .Some(etag) = resp.header("etag") else {
+        fail .InvalidResponse("put_object response missing ETag header")
+    }
+    if etag.is_empty() {
+        fail .InvalidResponse("put_object response contained empty ETag")
+    }
+    PutObjectOutput { etag: etag }
+}
+
+/// Delete a single object (`DELETE /<key>`, requires HTTP 204 or 200).
+pub fn delete_object(cfg: S3Config, key: str) needs { http.Client, std.sys.Clock } fails { Error } {
+    let resp = execute_signed(cfg, .Delete, .Some(key.clone()), [], [], [], MAX_XML_RESPONSE_BYTES)?
+    if resp.status != 204 && resp.status != 200 {
+        fail .InvalidResponse("delete_object expected HTTP 204/200, got HTTP ${resp.status}")
+    }
+}
+
+/// Batch delete up to 1,000 objects (`POST /?delete`) with BOTH Base64 `Content-MD5`
+/// (required by AWS S3 general-purpose buckets) and Base64 `x-amz-checksum-sha256`, plus full
+/// `<DeleteResult>` parsing so per-object errors are NEVER silently dropped.
+pub fn delete_objects(
+    cfg: S3Config,
+    keys: [str],
+    quiet: bool = false,
+) -> DeleteObjectsResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let xml_body = build_delete_objects_xml(keys, quiet)?
+    let xml_bytes = std.bytes.of_str(xml_body)
+    let md5_b64 = std.enc.base64_str(std.crypto.md5(xml_bytes.view_of()), .Standard)
+    let sha_b64 = std.enc.base64_str(std.crypto.sha256(xml_bytes.view_of()), .Standard)
+    let resp = execute_signed(
+        cfg,
+        .Post,
+        .None,
+        [QueryParam { key: "delete", value: "" }],
+        [
+            HeaderPair { name: "content-type", value: "application/xml" },
+            HeaderPair { name: "content-md5", value: md5_b64 },
+            HeaderPair { name: "x-amz-checksum-sha256", value: sha_b64 },
+            HeaderPair { name: "x-amz-sdk-checksum-algorithm", value: "SHA256" },
+        ],
+        xml_bytes.view_of(),
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    require_status(resp, 200, "delete_objects")?
+    parse_delete_objects_result(resp.bytes())?
+}
+
+/// Server-side copy (`PUT /<dest_key>` with `x-amz-copy-source`).
+/// Parses `<CopyObjectResult>` XML and detects HTTP 200 embedded `<Error>` documents.
+pub fn copy_object(
+    cfg: S3Config,
+    source: CopySource,
+    dest_key: str,
+) -> CopyObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_bucket(source.bucket)?
+    validate_key(source.key)?
+    let copy_src = "/${uri_encode(source.bucket, true)}/${uri_encode(source.key, false)}"
+    let resp = execute_signed(
+        cfg,
+        .Put,
+        .Some(dest_key.clone()),
+        [],
+        [HeaderPair { name: "x-amz-copy-source", value: copy_src }],
+        [],
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    require_status(resp, 200, "copy_object")?
+    parse_copy_object_result(resp.bytes())?
+}
+
+/// List objects in a bucket using `ListObjectsV2` (`GET /?encoding-type=url&list-type=2`).
+pub fn list_objects_v2(
+    cfg: S3Config,
+    opts: ListOptions,
+) -> ListObjectsResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let q: Vec<QueryParam> = [
+        QueryParam { key: "encoding-type", value: "url" },
+        QueryParam { key: "list-type", value: "2" },
+    ]
+    if opts.prefix is .Some(p) {
+        q.push(QueryParam { key: "prefix", value: p.clone() })
+    }
+    if opts.delimiter is .Some(d) {
+        q.push(QueryParam { key: "delimiter", value: d.clone() })
+    }
+    if opts.continuation_token is .Some(ct) {
+        q.push(QueryParam { key: "continuation-token", value: ct.clone() })
+    }
+    if opts.max_keys is .Some(mk) {
+        q.push(QueryParam { key: "max-keys", value: "$mk" })
+    }
+    let resp = execute_signed(cfg, .Get, .None, q, [], [], MAX_XML_RESPONSE_BYTES)?
+    require_status(resp, 200, "list_objects_v2")?
+    parse_list_objects_v2(resp.bytes())?
+}
+
+/// Initiate a multipart upload (`POST /<key>?uploads`), returning `upload_id`.
+pub fn create_multipart_upload(
+    cfg: S3Config,
+    key: str,
+    content_type: str,
+) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_no_crlf("content_type", content_type)?
+    let hdrs: Vec<HeaderPair> = if content_type.is_empty() {
+        []
+    } else {
+        [HeaderPair { name: "content-type", value: content_type.clone() }]
+    }
+    let resp = execute_signed(
+        cfg,
+        .Post,
+        .Some(key.clone()),
+        [QueryParam { key: "uploads", value: "" }],
+        hdrs,
+        [],
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    require_status(resp, 200, "create_multipart_upload")?
+    parse_initiate_multipart(resp.bytes())?
+}
+
+/// Upload one part of a multipart upload (`PUT /<key>?partNumber=<n>&uploadId=<id>`).
+/// Requires HTTP 200 and a non-empty acknowledged `ETag`.
+pub fn upload_part(
+    cfg: S3Config,
+    key: str,
+    upload_id: str,
+    part_number: u32,
+    body: [u8],
+) -> CompletedPart needs { http.Client, std.sys.Clock } fails { Error } {
+    if part_number == 0 || part_number > MAX_PART_NUMBER {
+        fail .InvalidMultipart("part_number $part_number must be in 1..=$MAX_PART_NUMBER")
+    }
+    if upload_id.is_empty() || upload_id.len() > 1024 {
+        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
+    }
+    let resp = execute_signed(
+        cfg,
+        .Put,
+        .Some(key.clone()),
+        [
+            QueryParam { key: "partNumber", value: "$part_number" },
+            QueryParam { key: "uploadId", value: upload_id.clone() },
+        ],
+        [],
+        body,
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    require_status(resp, 200, "upload_part")?
+    let .Some(etag) = resp.header("etag") else {
+        fail .InvalidResponse("upload_part response missing ETag header")
+    }
+    if etag.is_empty() {
+        fail .InvalidResponse("upload_part response contained empty ETag")
+    }
+    CompletedPart {
+        part_number: part_number
+        etag: etag
+    }
+}
+
+/// Complete a multipart upload (`POST /<key>?uploadId=<id>`).
+/// Validates HTTP 200, parses `<CompleteMultipartUploadResult>`, and rejects HTTP 200 embedded `<Error>` bodies.
+pub fn complete_multipart_upload(
+    cfg: S3Config,
+    key: str,
+    upload_id: str,
+    parts: [CompletedPart],
+) -> CompletedMultipart needs { http.Client, std.sys.Clock } fails { Error } {
+    if upload_id.is_empty() || upload_id.len() > 1024 {
+        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
+    }
+    let xml_body = build_complete_multipart_xml(parts)?
+    let resp = execute_signed(
+        cfg,
+        .Post,
+        .Some(key.clone()),
+        [QueryParam { key: "uploadId", value: upload_id.clone() }],
+        [HeaderPair { name: "content-type", value: "application/xml" }],
+        std.bytes.of_str(xml_body).view_of(),
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    require_status(resp, 200, "complete_multipart_upload")?
+    parse_complete_multipart(resp.bytes())?
+}
+
+/// Abort an in-progress multipart upload (`DELETE /<key>?uploadId=<id>`, requires HTTP 204 or 200).
+pub fn abort_multipart_upload(
+    cfg: S3Config,
+    key: str,
+    upload_id: str,
+) needs { http.Client, std.sys.Clock } fails { Error } {
+    if upload_id.is_empty() || upload_id.len() > 1024 {
+        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
+    }
+    let resp = execute_signed(
+        cfg,
+        .Delete,
+        .Some(key.clone()),
+        [QueryParam { key: "uploadId", value: upload_id.clone() }],
+        [],
+        [],
+        MAX_XML_RESPONSE_BYTES,
+    )?
+    if resp.status != 204 && resp.status != 200 {
+        fail .InvalidResponse("abort_multipart_upload expected HTTP 204/200, got HTTP ${resp.status}")
+    }
+}
+
+/// Generate a pure SigV4 presigned `GET` URL (no network call required).
+pub fn presign_get(
+    cfg: S3Config,
+    key: str,
+    expires_secs: u64,
+    now: std.time.Timestamp,
+) -> str fails { Error } {
+    let target = resolve_target(cfg, .Some(key.clone()))?
+    sigv4_presign_url(cfg.creds, PresignInput {
+        method: "GET"
+        scheme: target.scheme
+        host: target.host
+        canonical_uri: target.canonical_uri
+        extra_query: []
+        aws_region: cfg.aws_region.clone()
+        service: "s3"
+        amz_datetime: format_amz_datetime(now)
+        expires_secs: expires_secs
+    })?
+}
+
+/// Generate a pure SigV4 presigned `PUT` URL (no network call required).
+pub fn presign_put(
+    cfg: S3Config,
+    key: str,
+    expires_secs: u64,
+    now: std.time.Timestamp,
+) -> str fails { Error } {
+    let target = resolve_target(cfg, .Some(key.clone()))?
+    sigv4_presign_url(cfg.creds, PresignInput {
+        method: "PUT"
+        scheme: target.scheme
+        host: target.host
+        canonical_uri: target.canonical_uri
+        extra_query: []
+        aws_region: cfg.aws_region.clone()
+        service: "s3"
+        amz_datetime: format_amz_datetime(now)
+        expires_secs: expires_secs
+    })?
+}

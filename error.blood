@@ -1,0 +1,242 @@
+namespace s3
+
+/// Maximum S3 object key length in UTF-8 bytes (AWS S3 limit: 1024 bytes).
+pub const MAX_KEY_BYTES: u64 = 1024
+/// Maximum presigned URL expiration in seconds (AWS SigV4 limit: 7 days = 604800s).
+pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800
+/// Maximum multipart part number (AWS S3 limit: 10,000).
+pub const MAX_PART_NUMBER: u32 = 10_000
+/// Maximum keys in a single `delete_objects` batch request (AWS S3 limit: 1,000).
+pub const MAX_DELETE_BATCH: u64 = 1000
+/// Maximum XML/control-plane response size buffered and parsed (8 MiB).
+pub const MAX_XML_RESPONSE_BYTES: u64 = 8_388_608
+/// Default maximum buffered object body size for `get_object` (64 MiB; configurable on `S3Config`).
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 67_108_864
+/// Maximum query parameters accepted by canonical query builders.
+pub const MAX_QUERY_PARAMS: u64 = 256
+/// Maximum headers accepted by `sigv4_sign_request`.
+pub const MAX_SIGN_HEADERS: u64 = 128
+
+/// Uniform error type for `blood-s3`.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig(str),
+    InvalidBucket(str),
+    InvalidKey(str),
+    InvalidRange(str),
+    InvalidExpires(u64),
+    InvalidMultipart(str),
+    AuthError(str),
+    HttpError(str),
+    InvalidResponse(str),
+    S3Error {
+        status: u16,
+        code: str,
+        message: str,
+        request_id: str,
+    },
+    XmlError(str),
+    NotFound(str),
+    PreconditionFailed(str),
+    ResponseTooLarge(u64),
+}
+
+/// Strict, overflow-checked unsigned 64-bit ASCII decimal parser.
+/// Rejects empty strings, signs, trailing garbage, and values > `u64::MAX` (`18446744073709551615`).
+pub fn parse_u64_strict(raw: str) -> u64 fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidResponse("expected unsigned integer, got empty string")
+    }
+    let val: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidResponse("invalid decimal digit in '$trimmed'")
+        }
+        let d = (b - 48).to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .InvalidResponse("u64 overflow parsing '$trimmed'")
+        }
+        val = val * 10 + d
+    }
+    val
+}
+
+/// Validate an S3/R2 bucket name (`3..=63` lowercase ASCII letters, digits, `.`, `-`;
+/// must start and end with letter/digit; no consecutive dots `..`; not IPv4-shaped).
+pub fn validate_bucket(bucket: str) fails { Error } {
+    if bucket.len() < 3 || bucket.len() > 63 {
+        fail .InvalidBucket("bucket name must be 3..=63 bytes")
+    }
+    let prev_dot = false
+    let only_digits_and_dots = true
+    let dot_count: u64 = 0
+    for i in 0..bucket.len() {
+        let b = bucket.byte(i)
+        let is_lower = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        let is_dot = b == 46
+        let is_dash = b == 45
+        if !(is_lower || is_digit || is_dot || is_dash) {
+            fail .InvalidBucket("bucket name may only contain lowercase ASCII letters, digits, '.', and '-'")
+        }
+        if (i == 0 || i + 1 == bucket.len()) && !(is_lower || is_digit) {
+            fail .InvalidBucket("bucket name must start and end with a lowercase letter or digit")
+        }
+        if is_dot {
+            dot_count += 1
+            if prev_dot {
+                fail .InvalidBucket("bucket name must not contain consecutive dots '..'")
+            }
+        }
+        if !(is_digit || is_dot) {
+            only_digits_and_dots = false
+        }
+        prev_dot = is_dot
+    }
+    if only_digits_and_dots && dot_count == 3 {
+        fail .InvalidBucket("bucket name must not be formatted as an IPv4 address")
+    }
+}
+
+/// Validate an S3 object key (`1..=1024` UTF-8 bytes; rejects NUL, CR, LF).
+pub fn validate_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail .InvalidKey("object key must not be empty")
+    }
+    if key.len() > MAX_KEY_BYTES {
+        fail .InvalidKey("object key exceeds MAX_KEY_BYTES ($MAX_KEY_BYTES)")
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == 0 || b == 10 || b == 13 {
+            fail .InvalidKey("object key must not contain NUL, CR, or LF")
+        }
+    }
+}
+
+/// Validate that a string contains no XML 1.0 forbidden ASCII control characters
+/// (allows TAB 0x09, LF 0x0A, CR 0x0D; rejects 0x00..=0x08, 0x0B, 0x0C, 0x0E..=0x1F, 0x7F).
+priv fn validate_xml10_text(field: str, value: str) fails { Error } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            fail .XmlError("$field contains control character forbidden in XML 1.0")
+        }
+    }
+}
+
+/// Validate an AWS/R2 region identifier (`1..=64` lowercase ASCII alnum or `-`, e.g. `us-east-1`, `auto`).
+pub fn validate_region(aws_region: str) fails { Error } {
+    if aws_region.is_empty() || aws_region.len() > 64 {
+        fail .InvalidConfig("aws_region must be 1..=64 bytes")
+    }
+    for i in 0..aws_region.len() {
+        let b = aws_region.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok {
+            fail .InvalidConfig("aws_region must contain only lowercase ASCII letters, digits, or '-'")
+        }
+    }
+}
+
+/// Validate an AWS SigV4 service name (`1..=64` lowercase ASCII alnum or `-`, e.g. `"s3"`).
+priv fn validate_service(service: str) fails { Error } {
+    if service.is_empty() || service.len() > 64 {
+        fail .AuthError("service must be 1..=64 bytes")
+    }
+    for i in 0..service.len() {
+        let b = service.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok {
+            fail .AuthError("service must contain only lowercase ASCII letters, digits, or '-'")
+        }
+    }
+}
+
+/// Validate an access key ID (1..=128 printable ASCII chars, no whitespace, `/`, `,`, or `=`).
+priv fn validate_access_key_id(akid: str) fails { Error } {
+    if akid.is_empty() || akid.len() > 128 {
+        fail .AuthError("access_key_id must be 1..=128 bytes")
+    }
+    for i in 0..akid.len() {
+        let b = akid.byte(i)
+        if b <= 32 || b >= 127 || b == 47 || b == 44 || b == 61 {
+            fail .AuthError("access_key_id contains forbidden character")
+        }
+    }
+}
+
+/// Strictly validate `YYYYMMDDTHHMMSSZ` UTC timestamp syntax.
+priv fn validate_amz_datetime(dt: str) fails { Error } {
+    if dt.len() != 16 || dt.byte(8) != 84 || dt.byte(15) != 90 {
+        fail .AuthError("amz_datetime must match YYYYMMDDTHHMMSSZ")
+    }
+    for i in 0..16 {
+        if i == 8 || i == 15 {
+            continue
+        }
+        let b = dt.byte(i)
+        if b < 48 || b > 57 {
+            fail .AuthError("amz_datetime must contain ASCII digits in YYYYMMDDTHHMMSSZ")
+        }
+    }
+}
+
+/// Validate an RFC 7230 HTTP header field name (non-empty token characters, max 128 bytes).
+priv fn validate_http_header_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 128 {
+        fail .AuthError("header name must be 1..=128 bytes")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46
+        if !ok {
+            fail .AuthError("invalid HTTP header name '$name'")
+        }
+    }
+}
+
+/// Validate an HTTP method token (uppercase ASCII letters, 1..=16 bytes).
+priv fn validate_http_method(method: str) fails { Error } {
+    if method.is_empty() || method.len() > 16 {
+        fail .AuthError("HTTP method must be 1..=16 uppercase ASCII letters")
+    }
+    for i in 0..method.len() {
+        let b = method.byte(i)
+        if b < 65 || b > 90 {
+            fail .AuthError("HTTP method must contain only uppercase ASCII letters")
+        }
+    }
+}
+
+/// Validate `x-amz-content-sha256` payload digest (64 lowercase hex chars or `"UNSIGNED-PAYLOAD"`).
+priv fn validate_payload_sha256(digest: str) fails { Error } {
+    if digest == "UNSIGNED-PAYLOAD" {
+        return
+    }
+    if digest.len() != 64 {
+        fail .AuthError("payload_sha256 must be 64 lowercase hex chars or UNSIGNED-PAYLOAD")
+    }
+    for i in 0..64 {
+        let b = digest.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok {
+            fail .AuthError("payload_sha256 must be lowercase hex")
+        }
+    }
+}
+
+/// Validate a header value or token has no CR/LF/NUL control characters.
+priv fn validate_no_crlf(field: str, value: str) fails { Error } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 0 || b == 10 || b == 13 {
+            fail .InvalidConfig("$field must not contain NUL, CR, or LF")
+        }
+    }
+}

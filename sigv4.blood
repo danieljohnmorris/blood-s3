@@ -1,0 +1,369 @@
+namespace s3
+
+/// AWS / Cloudflare R2 / S3-compatible credentials.
+/// Implements a redacted `Show` so `secret_access_key` and `session_token` are never printed.
+@derive(Eq)
+pub struct Credentials {
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub session_token: Option<str>,
+}
+
+pub fn Credentials.new(access_key_id: str, secret_access_key: str) -> Credentials {
+    Credentials {
+        access_key_id: access_key_id.clone()
+        secret_access_key: secret_access_key.clone()
+        session_token: .None
+    }
+}
+
+pub fn Credentials.with_session_token(move c: Credentials, token: str) -> Credentials {
+    c.session_token = .Some(token.clone())
+    c
+}
+
+impl std.Show for Credentials {
+    fn show(c: Credentials, mut out: str) {
+        let tok = if c.session_token is .Some(_) { "Some([REDACTED])" } else { "None" }
+        out.push("Credentials { access_key_id: \"${c.access_key_id}\", secret_access_key: \"[REDACTED]\", session_token: $tok }")
+    }
+}
+
+/// Lowercase ASCII string helper for SigV4 canonical header names.
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Collapse sequential internal ASCII spaces and trim leading/trailing spaces (SigV4 Trimall).
+priv fn trimall_header_value(v: str) -> str {
+    let trimmed = v.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 32 || b == 9 {
+            if !prev_space {
+                out.push_byte(32)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Zero-padded decimal formatter for fixed-width UTC date/time fields.
+priv fn push_pad2(mut out: std.bytes.Bytes, v: i64) {
+    let d1 = ((v / 10) % 10).to_u8()
+    let d0 = (v % 10).to_u8()
+    out.push_byte(48 + d1)
+    out.push_byte(48 + d0)
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: i64) {
+    let d3 = ((v / 1000) % 10).to_u8()
+    let d2 = ((v / 100) % 10).to_u8()
+    let d1 = ((v / 10) % 10).to_u8()
+    let d0 = (v % 10).to_u8()
+    out.push_byte(48 + d3)
+    out.push_byte(48 + d2)
+    out.push_byte(48 + d1)
+    out.push_byte(48 + d0)
+}
+
+/// Format a `std.time.Timestamp` as AWS SigV4 `YYYYMMDDTHHMMSSZ` (UTC).
+pub fn format_amz_datetime(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_pad4(mut out, dt.date.year.to_i64())
+    push_pad2(mut out, dt.date.month.to_i64())
+    push_pad2(mut out, dt.date.day.to_i64())
+    out.push_byte(84) // 'T'
+    push_pad2(mut out, dt.time.hour.to_i64())
+    push_pad2(mut out, dt.time.minute.to_i64())
+    push_pad2(mut out, dt.time.second.to_i64())
+    out.push_byte(90) // 'Z'
+    ascii_bytes_to_str(out)
+}
+
+/// Extract the 8-byte `YYYYMMDD` date stamp from an `amz_date` (`YYYYMMDDTHHMMSSZ`).
+pub fn amz_date_stamp(amz_datetime: str) -> str {
+    if amz_datetime.len() >= 8 {
+        amz_datetime[0..8].clone()
+    } else {
+        amz_datetime.clone()
+    }
+}
+
+/// Compute lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode_lower(digest)
+}
+
+/// Scope components for AWS SigV4 key derivation (avoids swappable positional strings).
+@derive(Eq, Show)
+pub struct SigningScope {
+    pub date_stamp: str,
+    pub aws_region: str,
+    pub service: str,
+}
+
+/// Derive the 32-byte AWS SigV4 signing key:
+/// `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), aws_region), service), "aws4_request")`
+pub fn derive_signing_key(secret_access_key: str, scope: SigningScope) -> [u8; 32] {
+    let k_secret = "AWS4${secret_access_key}"
+    let k_date = std.crypto.hmac_sha256(std.bytes.of_str(k_secret).view_of(), std.bytes.of_str(scope.date_stamp).view_of())
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(scope.aws_region).view_of())
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str(scope.service).view_of())
+    std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request").view_of())
+}
+
+/// Header pair passed into SigV4 signing (intentionally does not derive `Show` to avoid leaking tokens).
+@derive(Eq)
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// Output of SigV4 header signing (redacted `Show` avoids leaking signatures).
+@derive(Eq)
+pub struct SignedHeaders {
+    pub authorization: str,
+    pub amz_date: str,
+    pub payload_sha256: str,
+    pub signed_headers: str,
+    pub signature: str,
+}
+
+impl std.Show for SignedHeaders {
+    fn show(s: SignedHeaders, mut out: str) {
+        out.push("SignedHeaders { amz_date: \"${s.amz_date}\", signed_headers: \"${s.signed_headers}\", signature: \"[REDACTED]\" }")
+    }
+}
+
+/// Inputs to `sigv4_sign_request` (avoids positional string parameters).
+@derive(Eq)
+pub struct SignInput {
+    pub method: str,
+    pub canonical_uri: str,
+    pub query: Vec<QueryParam>,
+    pub headers: Vec<HeaderPair>,
+    pub payload_sha256: str,
+    pub aws_region: str,
+    pub service: str,
+    pub amz_datetime: str,
+}
+
+priv fn validate_canonical_uri(uri: str) fails { Error } {
+    if uri.is_empty() || !uri.starts_with("/") {
+        fail .AuthError("canonical_uri must start with '/'")
+    }
+    for i in 0..uri.len() {
+        let b = uri.byte(i)
+        if b <= 32 || b == 127 || b == 63 || b == 35 {
+            fail .AuthError("canonical_uri must not contain whitespace, control chars, '?', or '#'")
+        }
+    }
+}
+
+/// Compute AWS Signature Version 4 `Authorization` header for an S3/R2 request.
+/// Strictly validates all signing inputs, rejects duplicate/conflicting singleton headers,
+/// and requires an explicit `host` header.
+pub fn sigv4_sign_request(creds: Credentials, input: SignInput) -> SignedHeaders fails { Error } {
+    validate_access_key_id(creds.access_key_id)?
+    if creds.secret_access_key.is_empty() {
+        fail .AuthError("secret_access_key must not be empty")
+    }
+    validate_http_method(input.method)?
+    validate_canonical_uri(input.canonical_uri)?
+    validate_region(input.aws_region)?
+    validate_service(input.service)?
+    validate_amz_datetime(input.amz_datetime)?
+    validate_payload_sha256(input.payload_sha256)?
+
+    if input.headers.len() > MAX_SIGN_HEADERS {
+        fail .AuthError("header count exceeds MAX_SIGN_HEADERS ($MAX_SIGN_HEADERS)")
+    }
+
+    // Normalize & validate headers; reject reserved/conflicting singleton headers.
+    let norm: Vec<HeaderPair> = []
+    let host_count: u64 = 0
+    for h in input.headers {
+        validate_http_header_name(h.name)?
+        validate_no_crlf("header value", h.value)?
+        let lname = to_ascii_lower(h.name)
+        if lname == "authorization" || lname == "x-amz-date" || lname == "x-amz-content-sha256" || lname == "x-amz-security-token" {
+            fail .AuthError("caller must not supply signer-managed header '$lname'")
+        }
+        if lname == "host" {
+            host_count += 1
+            if host_count > 1 {
+                fail .AuthError("duplicate 'host' header is forbidden")
+            }
+        }
+        norm.push(HeaderPair { name: lname, value: trimall_header_value(h.value) })
+    }
+    if host_count != 1 {
+        fail .AuthError("exactly one 'host' header is required for SigV4 signing")
+    }
+
+    // Authoritative signer-managed headers.
+    norm.push(HeaderPair { name: "x-amz-date", value: input.amz_datetime.clone() })
+    norm.push(HeaderPair { name: "x-amz-content-sha256", value: input.payload_sha256.clone() })
+    if creds.session_token is .Some(tok) {
+        validate_no_crlf("session_token", tok)?
+        norm.push(HeaderPair { name: "x-amz-security-token", value: trimall_header_value(tok) })
+    }
+
+    // Sort headers lexicographically by lowercase name.
+    let len = norm.len()
+    let i: u64 = 1
+    while i < len {
+        let cur = norm[i].clone()
+        let j = i
+        while j > 0 && cmp_str_bytes(norm[j - 1].name, cur.name) > 0 {
+            norm[j] = norm[j - 1].clone()
+            j -= 1
+        }
+        norm[j] = cur
+        i += 1
+    }
+
+    let canon_headers = std.bytes.Bytes.new()
+    let signed_list = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    let first_signed = true
+    while idx < norm.len() {
+        let name = norm[idx].name
+        if !first_signed {
+            signed_list.push_byte(59) // ';'
+        }
+        first_signed = false
+        signed_list.push_str(name)
+
+        canon_headers.push_str(name)
+        canon_headers.push_byte(58) // ':'
+        canon_headers.push_str(norm[idx].value)
+        idx += 1
+        while idx < norm.len() && norm[idx].name == name {
+            canon_headers.push_byte(44) // ','
+            canon_headers.push_str(norm[idx].value)
+            idx += 1
+        }
+        canon_headers.push_byte(10) // '\n'
+    }
+
+    let signed_headers_str = signed_list.to_str() catch { _ => fail .AuthError("invalid UTF-8 in signed headers") }
+    let canon_headers_str = canon_headers.to_str() catch { _ => fail .AuthError("invalid UTF-8 in canonical headers") }
+    let canon_query = canonical_query_string_checked(input.query.view_of())?
+
+    // Task 1: Canonical Request
+    let canon_req = "${input.method}\n${input.canonical_uri}\n${canon_query}\n${canon_headers_str}\n${signed_headers_str}\n${input.payload_sha256}"
+    let canon_req_hash = sha256_hex(std.bytes.of_str(canon_req).view_of())
+
+    // Task 2: String to Sign
+    let date_stamp = amz_date_stamp(input.amz_datetime)
+    let scope_str = "${date_stamp}/${input.aws_region}/${input.service}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${input.amz_datetime}\n${scope_str}\n${canon_req_hash}"
+
+    // Task 3: Signature
+    let signing_key = derive_signing_key(creds.secret_access_key, SigningScope {
+        date_stamp: date_stamp
+        aws_region: input.aws_region.clone()
+        service: input.service.clone()
+    })
+    let sig_bytes = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(string_to_sign).view_of())
+    let signature = hex_encode_lower(sig_bytes)
+
+    let auth = "AWS4-HMAC-SHA256 Credential=${creds.access_key_id}/${scope_str}, SignedHeaders=${signed_headers_str}, Signature=${signature}"
+    SignedHeaders {
+        authorization: auth
+        amz_date: input.amz_datetime.clone()
+        payload_sha256: input.payload_sha256.clone()
+        signed_headers: signed_headers_str
+        signature: signature
+    }
+}
+
+/// Inputs to `sigv4_presign_url`.
+@derive(Eq)
+pub struct PresignInput {
+    pub method: str,
+    pub scheme: str,
+    pub host: str,
+    pub canonical_uri: str,
+    pub extra_query: Vec<QueryParam>,
+    pub aws_region: str,
+    pub service: str,
+    pub amz_datetime: str,
+    pub expires_secs: u64,
+}
+
+/// Generate a SigV4 query-string presigned URL (`UNSIGNED-PAYLOAD`, `X-Amz-SignedHeaders=host`).
+/// Strictly validates URL components, rejects reserved `X-Amz-*` query collisions, and enforces `1..=604800`s expiry.
+pub fn sigv4_presign_url(creds: Credentials, input: PresignInput) -> str fails { Error } {
+    validate_access_key_id(creds.access_key_id)?
+    if creds.secret_access_key.is_empty() {
+        fail .AuthError("secret_access_key must not be empty")
+    }
+    validate_http_method(input.method)?
+    if input.scheme != "https" && input.scheme != "http" {
+        fail .InvalidConfig("presign scheme must be 'https' or 'http'")
+    }
+    let _ = validate_authority(input.host)?
+    validate_canonical_uri(input.canonical_uri)?
+    validate_region(input.aws_region)?
+    validate_service(input.service)?
+    validate_amz_datetime(input.amz_datetime)?
+    if input.expires_secs == 0 || input.expires_secs > MAX_PRESIGN_EXPIRES_SECS {
+        fail .InvalidExpires(input.expires_secs)
+    }
+
+    let date_stamp = amz_date_stamp(input.amz_datetime)
+    let scope = "${date_stamp}/${input.aws_region}/${input.service}/aws4_request"
+
+    let params: Vec<QueryParam> = []
+    for p in input.extra_query {
+        let lk = to_ascii_lower(p.key)
+        if lk.starts_with("x-amz-") {
+            fail .AuthError("extra_query must not supply reserved SigV4 parameter '${p.key}'")
+        }
+        params.push(p.clone())
+    }
+    params.push(QueryParam { key: "X-Amz-Algorithm", value: "AWS4-HMAC-SHA256" })
+    params.push(QueryParam { key: "X-Amz-Credential", value: "${creds.access_key_id}/${scope}" })
+    params.push(QueryParam { key: "X-Amz-Date", value: input.amz_datetime.clone() })
+    params.push(QueryParam { key: "X-Amz-Expires", value: "${input.expires_secs}" })
+    params.push(QueryParam { key: "X-Amz-SignedHeaders", value: "host" })
+    if creds.session_token is .Some(tok) {
+        validate_no_crlf("session_token", tok)?
+        params.push(QueryParam { key: "X-Amz-Security-Token", value: tok.clone() })
+    }
+
+    let canon_query = canonical_query_string_checked(params.view_of())?
+    let canon_req = "${input.method}\n${input.canonical_uri}\n${canon_query}\nhost:${input.host}\n\nhost\nUNSIGNED-PAYLOAD"
+    let canon_req_hash = sha256_hex(std.bytes.of_str(canon_req).view_of())
+    let string_to_sign = "AWS4-HMAC-SHA256\n${input.amz_datetime}\n${scope}\n${canon_req_hash}"
+
+    let signing_key = derive_signing_key(creds.secret_access_key, SigningScope {
+        date_stamp: date_stamp
+        aws_region: input.aws_region.clone()
+        service: input.service.clone()
+    })
+    let sig_bytes = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(string_to_sign).view_of())
+    let signature = hex_encode_lower(sig_bytes)
+
+    "${input.scheme}://${input.host}${input.canonical_uri}?${canon_query}&X-Amz-Signature=${signature}"
+}
