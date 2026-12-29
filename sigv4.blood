@@ -82,11 +82,33 @@ priv fn push_pad4(mut out: std.bytes.Bytes, v: i64) {
     out.push_byte(48 + d0)
 }
 
+/// Format a `std.time.Timestamp` as AWS SigV4 `YYYYMMDDTHHMMSSZ` (UTC), rejecting years outside `0..=9999`.
+priv fn format_amz_datetime_checked(ts: std.time.Timestamp) -> str fails { Error } {
+    let dt = std.time.utc(ts)
+    let year = dt.date.year.to_i64()
+    if year < 0 || year > 9999 {
+        fail .AuthError("timestamp year $year is outside SigV4 4-digit range 0000..=9999")
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_pad4(mut out, year)
+    push_pad2(mut out, dt.date.month.to_i64())
+    push_pad2(mut out, dt.date.day.to_i64())
+    out.push_byte(84) // 'T'
+    push_pad2(mut out, dt.time.hour.to_i64())
+    push_pad2(mut out, dt.time.minute.to_i64())
+    push_pad2(mut out, dt.time.second.to_i64())
+    out.push_byte(90) // 'Z'
+    ascii_bytes_to_str(out)
+}
+
 /// Format a `std.time.Timestamp` as AWS SigV4 `YYYYMMDDTHHMMSSZ` (UTC).
+/// Clamps out-of-range years to `0000..=9999`; internal signing paths use `format_amz_datetime_checked`.
 pub fn format_amz_datetime(ts: std.time.Timestamp) -> str {
     let dt = std.time.utc(ts)
+    let year = dt.date.year.to_i64()
+    let clamped_year = if year < 0 { 0 } else if year > 9999 { 9999 } else { year }
     let out = std.bytes.Bytes.with_capacity(16)
-    push_pad4(mut out, dt.date.year.to_i64())
+    push_pad4(mut out, clamped_year)
     push_pad2(mut out, dt.date.month.to_i64())
     push_pad2(mut out, dt.date.day.to_i64())
     out.push_byte(84) // 'T'
@@ -322,7 +344,8 @@ pub fn sigv4_presign_url(creds: Credentials, input: PresignInput) -> str fails {
     if input.scheme != "https" && input.scheme != "http" {
         fail .InvalidConfig("presign scheme must be 'https' or 'http'")
     }
-    let _ = validate_authority(input.host)?
+    let norm = normalize_authority(input.host, input.scheme)?
+    let host = norm.host
     validate_canonical_uri(input.canonical_uri)?
     validate_region(input.aws_region)?
     validate_service(input.service)?
@@ -353,7 +376,7 @@ pub fn sigv4_presign_url(creds: Credentials, input: PresignInput) -> str fails {
     }
 
     let canon_query = canonical_query_string_checked(params.view_of())?
-    let canon_req = "${input.method}\n${input.canonical_uri}\n${canon_query}\nhost:${input.host}\n\nhost\nUNSIGNED-PAYLOAD"
+    let canon_req = "${input.method}\n${input.canonical_uri}\n${canon_query}\nhost:${host}\n\nhost\nUNSIGNED-PAYLOAD"
     let canon_req_hash = sha256_hex(std.bytes.of_str(canon_req).view_of())
     let string_to_sign = "AWS4-HMAC-SHA256\n${input.amz_datetime}\n${scope}\n${canon_req_hash}"
 
@@ -365,5 +388,5 @@ pub fn sigv4_presign_url(creds: Credentials, input: PresignInput) -> str fails {
     let sig_bytes = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(string_to_sign).view_of())
     let signature = hex_encode_lower(sig_bytes)
 
-    "${input.scheme}://${input.host}${input.canonical_uri}?${canon_query}&X-Amz-Signature=${signature}"
+    "${input.scheme}://${host}${input.canonical_uri}?${canon_query}&X-Amz-Signature=${signature}"
 }

@@ -40,8 +40,11 @@ pub fn S3Config.aws(bucket: str, aws_region: str, creds: Credentials) -> S3Confi
 /// Configure a Cloudflare R2 client (`https://<account_id>.r2.cloudflarestorage.com`, aws_region `"auto"`, path-style).
 pub fn S3Config.cloudflare_r2(account_id: str, bucket: str, creds: Credentials) -> S3Config fails { Error } {
     validate_bucket(bucket)?
-    if account_id.is_empty() || account_id.len() > 64 {
-        fail .InvalidConfig("account_id must be 1..=64 bytes")
+    if account_id.is_empty() || account_id.len() > 63 {
+        fail .InvalidConfig("account_id must be 1..=63 bytes")
+    }
+    if account_id.byte(0) == 45 || account_id.byte(account_id.len() - 1) == 45 {
+        fail .InvalidConfig("account_id must not start or end with '-'")
     }
     for i in 0..account_id.len() {
         let b = account_id.byte(i)
@@ -229,7 +232,7 @@ priv fn execute_signed(
     max_response_bytes: u64,
 ) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
     let target = resolve_target(cfg, key)?
-    let amz_dt = format_amz_datetime(now_timestamp())
+    let amz_dt = format_amz_datetime_checked(now_timestamp())?
     let payload_hash = sha256_hex(body)
 
     let sign_headers: Vec<HeaderPair> = [HeaderPair { name: "host", value: target.host.clone() }]
@@ -287,15 +290,29 @@ priv fn require_status(resp: http.ClientResponse, expected: u16, op: str) fails 
     }
 }
 
-/// Download an object in full (`GET /<key>`, requires HTTP 200).
-pub fn get_object(cfg: S3Config, key: str) -> GetObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
-    let limit = if cfg.max_object_bytes > 0 { cfg.max_object_bytes } else { DEFAULT_MAX_OBJECT_BYTES }
-    let resp = execute_signed(cfg, .Get, .Some(key.clone()), [], [], [], limit)?
-    require_status(resp, 200, "get_object")?
-    let cl = match resp.header("content-length") {
-        .Some(s) => parse_u64_strict(s)?
+priv fn effective_max_object_bytes(cfg: S3Config) -> u64 {
+    if cfg.max_object_bytes > 0 { cfg.max_object_bytes } else { DEFAULT_MAX_OBJECT_BYTES }
+}
+
+priv fn verified_content_length(resp: http.ClientResponse, op: str) -> u64 fails { Error } {
+    match resp.header("content-length") {
+        .Some(s) => {
+            let parsed = parse_u64_strict(s)?
+            if parsed != resp.body.len() {
+                fail .InvalidResponse("$op Content-Length ($parsed) does not match body length (${resp.body.len()})")
+            }
+            parsed
+        }
         .None => resp.body.len()
     }
+}
+
+/// Download an object in full (`GET /<key>`, requires HTTP 200).
+pub fn get_object(cfg: S3Config, key: str) -> GetObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
+    let limit = effective_max_object_bytes(cfg)
+    let resp = execute_signed(cfg, .Get, .Some(key.clone()), [], [], [], limit)?
+    require_status(resp, 200, "get_object")?
+    let cl = verified_content_length(resp, "get_object")?
     GetObjectOutput {
         body: resp.body.clone()
         etag: resp.header("etag")
@@ -362,10 +379,9 @@ pub fn get_object_range(
         fail .InvalidRange("range length overflows u64")
     }
     let max_len = span + 1
-    let cap = if cfg.max_object_bytes > 0 && max_len > cfg.max_object_bytes {
+    let limit = effective_max_object_bytes(cfg)
+    if max_len > limit {
         fail .ResponseTooLarge(max_len)
-    } else {
-        max_len
     }
     let resp = execute_signed(
         cfg,
@@ -374,17 +390,14 @@ pub fn get_object_range(
         [],
         [HeaderPair { name: "range", value: "bytes=$start-$end" }],
         [],
-        cap,
+        max_len,
     )?
     require_status(resp, 206, "get_object_range")?
     let .Some(cr) = resp.header("content-range") else {
         fail .InvalidResponse("get_object_range missing Content-Range header")
     }
     verify_content_range(cr, start, end, resp.body.len())?
-    let cl = match resp.header("content-length") {
-        .Some(s) => parse_u64_strict(s)?
-        .None => resp.body.len()
-    }
+    let cl = verified_content_length(resp, "get_object_range")?
     GetObjectOutput {
         body: resp.body.clone()
         etag: resp.header("etag")
@@ -394,14 +407,14 @@ pub fn get_object_range(
     }
 }
 
-/// Fetch object metadata without downloading the body (`HEAD /<key>`, requires HTTP 200).
+/// Fetch object metadata without downloading the body (`HEAD /<key>`, requires HTTP 200 and `Content-Length`).
 pub fn head_object(cfg: S3Config, key: str) -> HeadObjectOutput needs { http.Client, std.sys.Clock } fails { Error } {
     let resp = execute_signed(cfg, .Head, .Some(key.clone()), [], [], [], MAX_XML_RESPONSE_BYTES)?
     require_status(resp, 200, "head_object")?
-    let cl = match resp.header("content-length") {
-        .Some(s) => parse_u64_strict(s)?
-        .None => 0
+    let .Some(cl_raw) = resp.header("content-length") else {
+        fail .InvalidResponse("head_object response missing Content-Length header")
     }
+    let cl = parse_u64_strict(cl_raw)?
     HeadObjectOutput {
         etag: resp.header("etag")
         content_type: resp.header("content-type")
@@ -442,9 +455,50 @@ pub fn delete_object(cfg: S3Config, key: str) needs { http.Client, std.sys.Clock
     }
 }
 
-/// Batch delete up to 1,000 objects (`POST /?delete`) with BOTH Base64 `Content-MD5`
-/// (required by AWS S3 general-purpose buckets) and Base64 `x-amz-checksum-sha256`, plus full
-/// `<DeleteResult>` parsing so per-object errors are NEVER silently dropped.
+priv fn reconcile_delete_result(keys: [str], quiet: bool, res: DeleteObjectsResult) fails { Error } {
+    let expected = Map.new<str, u64>()
+    for k in keys {
+        let cur = expected.lookup(k) ?? 0
+        expected.insert(k.clone(), cur + 1)
+    }
+
+    let seen = Map.new<str, u64>()
+    for dk in res.deleted {
+        if !expected.contains(dk) {
+            fail .InvalidResponse("delete_objects response contained unexpected deleted key '$dk'")
+        }
+        let cur = seen.lookup(dk) ?? 0
+        seen.insert(dk.clone(), cur + 1)
+    }
+    for err in res.errors {
+        if !expected.contains(err.key) {
+            fail .InvalidResponse("delete_objects response contained unexpected error key '${err.key}'")
+        }
+        let cur = seen.lookup(err.key) ?? 0
+        seen.insert(err.key.clone(), cur + 1)
+    }
+
+    let total_seen = res.deleted.len() + res.errors.len()
+    if !quiet {
+        if total_seen != keys.len() {
+            fail .InvalidResponse("delete_objects response accounted for $total_seen of ${keys.len()} requested keys")
+        }
+        for k in keys {
+            let exp_n = expected.lookup(k) ?? 0
+            let seen_n = seen.lookup(k) ?? 0
+            if seen_n != exp_n {
+                fail .InvalidResponse("delete_objects response count mismatch for key '$k' (expected $exp_n, got $seen_n)")
+            }
+        }
+    } else if total_seen > keys.len() {
+        fail .InvalidResponse("delete_objects quiet response returned $total_seen entries for ${keys.len()} requested keys")
+    }
+}
+
+/// Batch delete up to 1,000 objects (`POST /?delete`) with Base64 `Content-MD5`
+/// (required by AWS S3 general-purpose buckets; never sends conflicting dual checksum headers),
+/// plus full `<DeleteResult>` parsing and key reconciliation so incomplete or per-object errors
+/// are NEVER silently dropped.
 pub fn delete_objects(
     cfg: S3Config,
     keys: [str],
@@ -453,7 +507,6 @@ pub fn delete_objects(
     let xml_body = build_delete_objects_xml(keys, quiet)?
     let xml_bytes = std.bytes.of_str(xml_body)
     let md5_b64 = std.enc.base64_str(std.crypto.md5(xml_bytes.view_of()), .Standard)
-    let sha_b64 = std.enc.base64_str(std.crypto.sha256(xml_bytes.view_of()), .Standard)
     let resp = execute_signed(
         cfg,
         .Post,
@@ -462,14 +515,14 @@ pub fn delete_objects(
         [
             HeaderPair { name: "content-type", value: "application/xml" },
             HeaderPair { name: "content-md5", value: md5_b64 },
-            HeaderPair { name: "x-amz-checksum-sha256", value: sha_b64 },
-            HeaderPair { name: "x-amz-sdk-checksum-algorithm", value: "SHA256" },
         ],
         xml_bytes.view_of(),
         MAX_XML_RESPONSE_BYTES,
     )?
     require_status(resp, 200, "delete_objects")?
-    parse_delete_objects_result(resp.bytes())?
+    let parsed = parse_delete_objects_result(resp.bytes())?
+    reconcile_delete_result(keys, quiet, parsed)?
+    parsed
 }
 
 /// Server-side copy (`PUT /<dest_key>` with `x-amz-copy-source`).
@@ -543,7 +596,9 @@ pub fn create_multipart_upload(
         MAX_XML_RESPONSE_BYTES,
     )?
     require_status(resp, 200, "create_multipart_upload")?
-    parse_initiate_multipart(resp.bytes())?
+    let upload_id = parse_initiate_multipart(resp.bytes())?
+    validate_upload_id(upload_id)?
+    upload_id
 }
 
 /// Upload one part of a multipart upload (`PUT /<key>?partNumber=<n>&uploadId=<id>`).
@@ -558,9 +613,7 @@ pub fn upload_part(
     if part_number == 0 || part_number > MAX_PART_NUMBER {
         fail .InvalidMultipart("part_number $part_number must be in 1..=$MAX_PART_NUMBER")
     }
-    if upload_id.is_empty() || upload_id.len() > 1024 {
-        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
-    }
+    validate_upload_id(upload_id)?
     let resp = execute_signed(
         cfg,
         .Put,
@@ -594,9 +647,7 @@ pub fn complete_multipart_upload(
     upload_id: str,
     parts: [CompletedPart],
 ) -> CompletedMultipart needs { http.Client, std.sys.Clock } fails { Error } {
-    if upload_id.is_empty() || upload_id.len() > 1024 {
-        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
-    }
+    validate_upload_id(upload_id)?
     let xml_body = build_complete_multipart_xml(parts)?
     let resp = execute_signed(
         cfg,
@@ -617,9 +668,7 @@ pub fn abort_multipart_upload(
     key: str,
     upload_id: str,
 ) needs { http.Client, std.sys.Clock } fails { Error } {
-    if upload_id.is_empty() || upload_id.len() > 1024 {
-        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
-    }
+    validate_upload_id(upload_id)?
     let resp = execute_signed(
         cfg,
         .Delete,
@@ -650,7 +699,7 @@ pub fn presign_get(
         extra_query: []
         aws_region: cfg.aws_region.clone()
         service: "s3"
-        amz_datetime: format_amz_datetime(now)
+        amz_datetime: format_amz_datetime_checked(now)?
         expires_secs: expires_secs
     })?
 }
@@ -671,7 +720,7 @@ pub fn presign_put(
         extra_query: []
         aws_region: cfg.aws_region.clone()
         service: "s3"
-        amz_datetime: format_amz_datetime(now)
+        amz_datetime: format_amz_datetime_checked(now)?
         expires_secs: expires_secs
     })?
 }

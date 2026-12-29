@@ -189,6 +189,9 @@ priv fn parse_port_strict(raw: str) -> u64 fails { Error } {
     if raw.is_empty() || raw.len() > 5 {
         fail .InvalidConfig("port must be 1..=5 ASCII digits")
     }
+    if raw.byte(0) == 48 {
+        fail .InvalidConfig("port must not have leading zeros")
+    }
     let val: u64 = 0
     for i in 0..raw.len() {
         let b = raw.byte(i)
@@ -203,9 +206,19 @@ priv fn parse_port_strict(raw: str) -> u64 fails { Error } {
     val
 }
 
-/// Validate a hostname, IPv4 literal, or bracketed IPv6 literal with optional `:port` (`1..=65535`).
-/// Returns `true` if the host is an IP literal (IPv4 or bracketed IPv6).
-priv fn validate_authority(authority: str) -> bool fails { Error } {
+priv struct NormalizedAuthority {
+    pub host: str,
+    pub is_ip_literal: bool,
+}
+
+priv fn is_default_port(scheme: str, port: u64) -> bool {
+    (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+}
+
+/// Validate and canonicalize a hostname, IPv4 literal, or bracketed IPv6 literal with optional `:port`.
+/// Lowercases ASCII host / IPv6 hex, rejects leading-zero ports, and strips default `:443` (`https`) / `:80` (`http`)
+/// so the signed `host` header matches `http.Client`'s wire `Host:` header.
+priv fn normalize_authority(authority: str, scheme: str) -> NormalizedAuthority fails { Error } {
     if authority.is_empty() || authority.len() > 255 {
         fail .InvalidConfig("authority must be 1..=255 bytes")
     }
@@ -229,13 +242,18 @@ priv fn validate_authority(authority: str) -> bool fails { Error } {
         if ci <= 2 || colon_count < 2 {
             fail .InvalidConfig("invalid IPv6 literal in authority")
         }
+        let addr_lower = to_ascii_lower(authority[0..(ci + 1)].clone())
         if ci + 1 < authority.len() {
             if authority.byte(ci + 1) != 58 {
                 fail .InvalidConfig("expected ':port' after ']' in IPv6 authority")
             }
-            let _ = parse_port_strict(authority[(ci + 2)..authority.len()].clone())?
+            let port = parse_port_strict(authority[(ci + 2)..authority.len()].clone())?
+            if is_default_port(scheme, port) {
+                return NormalizedAuthority { host: addr_lower, is_ip_literal: true }
+            }
+            return NormalizedAuthority { host: "${addr_lower}:${port}", is_ip_literal: true }
         }
-        return true
+        return NormalizedAuthority { host: addr_lower, is_ip_literal: true }
     }
 
     // Split optional `:port` (reject multiple colons outside brackets).
@@ -248,9 +266,11 @@ priv fn validate_authority(authority: str) -> bool fails { Error } {
             colon_idx = .Some(i)
         }
     }
+    let port_opt: Option<u64> = .None
     let host_part = match colon_idx {
         .Some(ci) => {
-            let _ = parse_port_strict(authority[(ci + 1)..authority.len()].clone())?
+            let p = parse_port_strict(authority[(ci + 1)..authority.len()].clone())?
+            port_opt = .Some(p)
             authority[0..ci].clone()
         }
         .None => authority.clone()
@@ -293,7 +313,12 @@ priv fn validate_authority(authority: str) -> bool fails { Error } {
     if prev_dash {
         fail .InvalidConfig("DNS label must not end with '-'")
     }
-    only_digits_dots
+    let host_lower = to_ascii_lower(host_part)
+    let canon_host = match port_opt {
+        .Some(p) => if is_default_port(scheme, p) { host_lower } else { "${host_lower}:${p}" }
+        .None => host_lower
+    }
+    NormalizedAuthority { host: canon_host, is_ip_literal: only_digits_dots }
 }
 
 /// Parse and validate an S3/R2 endpoint URL (`https://...` or opt-in `http://...`).
@@ -332,11 +357,11 @@ pub fn parse_endpoint(endpoint: str, allow_http: bool) -> ParsedEndpoint fails {
             break
         }
     }
-    let host = match slash_idx {
+    let raw_host = match slash_idx {
         .Some(idx) => rest[0..idx].clone()
         .None => rest.clone()
     }
-    let is_ip = validate_authority(host)?
+    let norm = normalize_authority(raw_host, scheme)?
 
     let base_path = match slash_idx {
         .Some(idx) => {
@@ -349,5 +374,5 @@ pub fn parse_endpoint(endpoint: str, allow_http: bool) -> ParsedEndpoint fails {
         }
         .None => ""
     }
-    ParsedEndpoint { scheme: scheme, host: host, is_ip_literal: is_ip, base_path: base_path }
+    ParsedEndpoint { scheme: scheme, host: norm.host, is_ip_literal: norm.is_ip_literal, base_path: base_path }
 }

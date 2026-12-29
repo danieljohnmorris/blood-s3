@@ -238,12 +238,12 @@ test "end-to-end S3/R2 client over http.Client.Stub: CRUD, range 206, copy, dele
 
         let reqs = http.ClientStubCtrl.requests()
         assert reqs.len() == 13
-        // Verify DeleteObjects request (index 6) carried BOTH exact Base64 Content-MD5 and x-amz-checksum-sha256
+        // Verify DeleteObjects request (index 6) carried ONLY Base64 Content-MD5 (never conflicting dual checksum headers)
         let expected_xml = "<Delete><Object><Key>a.txt</Key></Object></Delete>"
         let expected_md5 = std.enc.base64_str(std.crypto.md5(std.bytes.of_str(expected_xml).view_of()), .Standard)
-        let expected_sha = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(expected_xml).view_of()), .Standard)
         assert reqs[6].headers.get("content-md5") == .Some(expected_md5)
-        assert reqs[6].headers.get("x-amz-checksum-sha256") == .Some(expected_sha)
+        assert reqs[6].headers.get("x-amz-checksum-sha256") == .None
+        assert reqs[6].headers.get("x-amz-sdk-checksum-algorithm") == .None
         for r in reqs {
             let auth = r.headers.get("authorization") ?? ""
             assert auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
@@ -292,4 +292,125 @@ test "R2-02..R2-06: truncated range rejection, raw canonical_uri delimiters, str
         // EOF clipping (0-4/5 when requesting 0-9) is valid and succeeds!
         assert get_object_range(cfg, "eof.txt", 0, 9)?.body.len() == 5
     }
+}
+
+test "Security: XML 1.0 U+FFFE/U+FFFF rejection prevents wrong-key deletion" {
+    let key_fffe = std.text.from_utf8([97, 0xEF, 0xBF, 0xBE, 98])?
+    let key_ffff = std.text.from_utf8([97, 0xEF, 0xBF, 0xBF, 98])?
+    assert (try { build_delete_objects_xml([key_fffe.clone()], false)? }) is .Err(.XmlError(_))
+    assert (try { build_delete_objects_xml([key_ffff.clone()], false)? }) is .Err(.XmlError(_))
+    assert (try {
+        build_complete_multipart_xml([CompletedPart { part_number: 1, etag: key_fffe }])?
+    }) is .Err(.XmlError(_))
+    assert (try {
+        build_complete_multipart_xml([CompletedPart { part_number: 1, etag: key_ffff }])?
+    }) is .Err(.XmlError(_))
+}
+
+test "Security: authority canonicalization (lowercase host/IPv6, default port stripping, leading-zero port rejection)" {
+    let ep_https = parse_endpoint("https://S3.US-EAST-1.AmazonAWS.com:443/", false)?
+    assert ep_https.host == "s3.us-east-1.amazonaws.com"
+
+    let ep_http = parse_endpoint("http://MinIO.Local:80/base/", true)?
+    assert ep_http.host == "minio.local"
+    assert ep_http.base_path == "/base"
+
+    let ep_custom = parse_endpoint("https://MinIO.Local:9000", false)?
+    assert ep_custom.host == "minio.local:9000"
+
+    let ep_v6_def = parse_endpoint("https://[2001:DB8::A1]:443", false)?
+    assert ep_v6_def.host == "[2001:db8::a1]"
+    assert ep_v6_def.is_ip_literal
+
+    let ep_v6_port = parse_endpoint("http://[2001:DB8::A1]:9000", true)?
+    assert ep_v6_port.host == "[2001:db8::a1]:9000"
+
+    // Leading-zero ports must be rejected
+    assert (try { parse_endpoint("https://example.com:0443", false)? }) is .Err(.InvalidConfig(_))
+    assert (try { parse_endpoint("http://example.com:080", true)? }) is .Err(.InvalidConfig(_))
+    assert (try { parse_endpoint("https://[::1]:0443", false)? }) is .Err(.InvalidConfig(_))
+
+    // Presign URL canonicalizes uppercase host and default port to match wire Host header
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let u_norm = sigv4_presign_url(creds, PresignInput {
+        method: "GET"
+        scheme: "https"
+        host: "ExampleBucket.S3.AmazonAWS.com:443"
+        canonical_uri: "/test.txt"
+        extra_query: []
+        aws_region: "us-east-1"
+        service: "s3"
+        amz_datetime: "20130524T000000Z"
+        expires_secs: 86400
+    })?
+    assert u_norm.starts_with("https://examplebucket.s3.amazonaws.com/test.txt?")
+    assert u_norm.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+
+    // DNS label edge cases in region / R2 account_id
+    assert (try { S3Config.cloudflare_r2("-acct", "assets", creds)? }) is .Err(.InvalidConfig(_))
+    assert (try { S3Config.cloudflare_r2("acct-", "assets", creds)? }) is .Err(.InvalidConfig(_))
+    assert (try { validate_region("-us-east-1")? }) is .Err(.InvalidConfig(_))
+    assert (try { validate_region("us-east-1-")? }) is .Err(.InvalidConfig(_))
+}
+
+test "Security: Content-Length mismatch, range default limit, HEAD missing CL, incomplete DeleteResult, UploadId limit, year bounds" {
+    let creds = Credentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    let cfg = S3Config.cloudflare_r2("acct999", "my-bucket", creds)?
+
+    let bad_cl_hdrs = http.ClientHeaders.new()
+    bad_cl_hdrs.set("content-length", "100")?
+
+    let bad_range_cl_hdrs = http.ClientHeaders.new()
+    bad_range_cl_hdrs.set("content-range", "bytes 0-4/10")?
+    bad_range_cl_hdrs.set("content-length", "99")?
+
+    let head_no_cl = http.ClientHeaders.new()
+    head_no_cl.set("etag", "\"e1\"")?
+
+    // Oversized 1025-byte UploadId
+    let big_uid_bytes = std.bytes.Bytes.with_capacity(1025)
+    for _ in 0..1025 {
+        big_uid_bytes.push_byte(97)
+    }
+    let big_uid = big_uid_bytes.to_str()?
+    let init_big_uid = "<InitiateMultipartUploadResult><Bucket>my-bucket</Bucket><Key>big.bin</Key><UploadId>${big_uid}</UploadId></InitiateMultipartUploadResult>"
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/bad-cl.txt" }, 200, bad_cl_hdrs, [1, 2, 3, 4, 5]))
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/my-bucket/bad-range-cl.txt" }, 206, bad_range_cl_hdrs, [1, 2, 3, 4, 5]))
+        .with_route(http.StubRoute.ok(.Head, .Exact { path: "/my-bucket/no-cl.txt" }, 200, head_no_cl, []))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/my-bucket/?delete=" }, 200, "<DeleteResult><Deleted><Key>a.txt</Key></Deleted></DeleteResult>"))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/my-bucket/big.bin?uploads=" }, 200, init_big_uid))
+
+    provide { http.Client.Stub(move stub_cfg), std.sys.Host } {
+        // Mismatched Content-Length rejected in both get_object and get_object_range
+        assert (try { get_object(cfg, "bad-cl.txt")? }) is .Err(.InvalidResponse(_))
+        assert (try { get_object_range(cfg, "bad-range-cl.txt", 0, 4)? }) is .Err(.InvalidResponse(_))
+
+        // HEAD without Content-Length rejected (never fabricated as 0)
+        assert (try { head_object(cfg, "no-cl.txt")? }) is .Err(.InvalidResponse(_))
+
+        // Incomplete non-quiet DeleteResult (requested 2 keys, only 1 acknowledged) rejected
+        assert (try { delete_objects(cfg, ["a.txt", "b.txt"], false)? }) is .Err(.InvalidResponse(_))
+
+        // Quiet DeleteResult with subset of requested keys succeeds
+        let quiet_res = delete_objects(cfg, ["a.txt", "b.txt"], true)?
+        assert quiet_res.deleted == ["a.txt"]
+
+        // Oversized UploadId rejected at initiation time
+        assert (try { create_multipart_upload(cfg, "big.bin", "application/octet-stream")? }) is .Err(.InvalidMultipart(_))
+
+        // max_object_bytes == 0 falls back to DEFAULT_MAX_OBJECT_BYTES in get_object_range
+        let zero_cfg = cfg.clone()
+        zero_cfg.max_object_bytes = 0
+        assert (try { get_object_range(zero_cfg, "bad-range-cl.txt", 0, DEFAULT_MAX_OBJECT_BYTES)? }) is .Err(.ResponseTooLarge(_))
+    }
+
+    // Extreme timestamp bounds format cleanly as 16-char YYYYMMDDTHHMMSSZ without overflow/trap
+    let dt_min = format_amz_datetime(std.time.Timestamp { ns: -9_223_372_036_854_775_000 })
+    assert dt_min.len() == 16
+    assert dt_min.starts_with("1677")
+    let dt_max = format_amz_datetime(std.time.Timestamp { ns: std.i64.MAX })
+    assert dt_max.len() == 16
+    assert dt_max.starts_with("2262")
 }

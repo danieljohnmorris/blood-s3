@@ -116,27 +116,50 @@ pub fn validate_key(key: str) fails { Error } {
     }
 }
 
-/// Validate that a string contains no XML 1.0 forbidden ASCII control characters
-/// (allows TAB 0x09, LF 0x0A, CR 0x0D; rejects 0x00..=0x08, 0x0B, 0x0C, 0x0E..=0x1F, 0x7F).
+/// Validate that a string contains no XML 1.0 forbidden characters:
+/// rejects ASCII control chars (0x00..=0x08, 0x0B, 0x0C, 0x0E..=0x1F, 0x7F; allows TAB/LF/CR)
+/// and UTF-8 noncharacters U+FFFE (0xEF 0xBF 0xBE) and U+FFFF (0xEF 0xBF 0xBF).
 priv fn validate_xml10_text(field: str, value: str) fails { Error } {
     for i in 0..value.len() {
         let b = value.byte(i)
         if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
             fail .XmlError("$field contains control character forbidden in XML 1.0")
         }
+        if b == 0xEF && i + 2 < value.len() && value.byte(i + 1) == 0xBF {
+            let b2 = value.byte(i + 2)
+            if b2 == 0xBE || b2 == 0xBF {
+                fail .XmlError("$field contains noncharacter U+FFFE/U+FFFF forbidden in XML 1.0")
+            }
+        }
     }
 }
 
-/// Validate an AWS/R2 region identifier (`1..=64` lowercase ASCII alnum or `-`, e.g. `us-east-1`, `auto`).
+/// Validate an AWS/R2 region identifier (`1..=63` lowercase ASCII alnum or `-`, no leading/trailing `-`).
 pub fn validate_region(aws_region: str) fails { Error } {
-    if aws_region.is_empty() || aws_region.len() > 64 {
-        fail .InvalidConfig("aws_region must be 1..=64 bytes")
+    if aws_region.is_empty() || aws_region.len() > 63 {
+        fail .InvalidConfig("aws_region must be 1..=63 bytes")
+    }
+    if aws_region.byte(0) == 45 || aws_region.byte(aws_region.len() - 1) == 45 {
+        fail .InvalidConfig("aws_region must not start or end with '-'")
     }
     for i in 0..aws_region.len() {
         let b = aws_region.byte(i)
         let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
         if !ok {
             fail .InvalidConfig("aws_region must contain only lowercase ASCII letters, digits, or '-'")
+        }
+    }
+}
+
+/// Validate a multipart `upload_id` (`1..=1024` bytes, no NUL/CR/LF).
+priv fn validate_upload_id(upload_id: str) fails { Error } {
+    if upload_id.is_empty() || upload_id.len() > 1024 {
+        fail .InvalidMultipart("upload_id must be 1..=1024 bytes")
+    }
+    for i in 0..upload_id.len() {
+        let b = upload_id.byte(i)
+        if b == 0 || b == 10 || b == 13 {
+            fail .InvalidMultipart("upload_id must not contain NUL, CR, or LF")
         }
     }
 }
