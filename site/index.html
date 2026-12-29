@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-s3 v0.1.0 — Pure-Blood AWS S3, Cloudflare R2 & MinIO Client</title>
+  <meta name="description" content="Pure-Blood, zero-FFI S3, Cloudflare R2, and MinIO object storage client with AWS SigV4 signing, presigned URLs, and multipart uploads.">
+  <meta property="og:title" content="blood-s3 v0.1.0">
+  <meta property="og:description" content="Pure-Blood, zero-FFI S3, Cloudflare R2, and MinIO object storage client with AWS SigV4 signing, presigned URLs, and multipart uploads.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/" class="active">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>blood-s3</span><span class="logo-ver">v0.1.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/blood-s3" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>S3, Cloudflare R2, and MinIO in pure Blood — zero C/CRT FFI.</h1>
+          <p class="lead">Built directly on Blood's <code>std.crypto</code> (SHA-256, HMAC-SHA256, MD5), <code>pkg/http</code>, and <code>pkg/xml</code>. Verified byte-for-byte against official AWS SigV4 test vectors and unit-testable via <code>http.Client.Stub</code>.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/blood-s3@v0.1.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/blood-s3@v0.1.0">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/blood-s3">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">SigV4 Vectors</span><span class="ledger-val"><strong>Byte-for-byte match</strong> against official AWS S3 GET Object &amp; Presigned URL KATs</span></li>
+          <li><span class="ledger-key">Providers</span><span class="ledger-val"><strong>AWS S3 · Cloudflare R2 · MinIO</strong> · Tigris · Backblaze B2 (HTTPS enforced by default)</span></li>
+          <li><span class="ledger-key">Protocol Safety</span><span class="ledger-val"><strong>HTTP 200 embedded <code>&lt;Error&gt;</code></strong> detection · <code>Content-MD5</code> + SHA-256 · <code>Content-Range</code> checks</span></li>
+          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>3× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 6/6 scrubbed tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="r2">Cloudflare R2</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="presign">Pure Presigned URLs</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="multipart">Multipart & Batch Delete</button>
+        </div>
+        <div class="tab-panel active" data-panel="r2">
+<pre>let creds = s3.Credentials.new(access_key, secret_key)
+let cfg = s3.S3Config.cloudflare_r2(&quot;my-account-id&quot;, &quot;my-bucket&quot;, creds)?
+
+let put = s3.put_object(cfg, &quot;hello.txt&quot;, std.bytes.of_str(&quot;hello world&quot;).view_of(), &quot;text/plain&quot;)?
+let obj = s3.get_object(cfg, &quot;hello.txt&quot;)?
+let listed = s3.list_objects_v2(cfg, s3.ListOptions.new())?</pre>
+        </div>
+        <div class="tab-panel" data-panel="presign">
+<pre>// Zero network call — pure SigV4 signing with 1..=604800s expiry bounds
+let now = std.time.Timestamp { ns: std.time.wall_ns() }
+let get_url = s3.presign_get(cfg, &quot;reports/q4.pdf&quot;, 3600, now)?
+let put_url = s3.presign_put(cfg, &quot;uploads/new.bin&quot;, 900, now)?</pre>
+        </div>
+        <div class="tab-panel" data-panel="multipart">
+<pre>let uid = s3.create_multipart_upload(cfg, &quot;archive.tar&quot;, &quot;application/x-tar&quot;)?
+let p1 = s3.upload_part(cfg, &quot;archive.tar&quot;, uid, 1, chunk1)?
+let done = s3.complete_multipart_upload(cfg, &quot;archive.tar&quot;, uid, [p1])?
+
+// Sends Base64 Content-MD5 + x-amz-checksum-sha256 and returns per-key errors
+let del = s3.delete_objects(cfg, [&quot;old-1.txt&quot;, &quot;old-2.txt&quot;])?</pre>
+        </div>
+      </div>
+
+      <h2 id="guarantees">Verified Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Object Identity</strong></td><td>Unconditional <code>/</code> separator preserves leading-slash keys (<code>/foo</code> != <code>foo</code>)</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Embedded Error Guard</strong></td><td>Detects AWS HTTP 200 embedded <code>&lt;Error&gt;</code> in <code>CopyObject</code> &amp; <code>CompleteMultipartUpload</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Batch Delete Integrity</strong></td><td>Sends Base64 <code>Content-MD5</code> + <code>x-amz-checksum-sha256</code> and parses <code>&lt;DeleteResult&gt;</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Credential Redaction</strong></td><td>Redacted <code>Show</code> on <code>Credentials</code>, <code>SignedHeaders</code>, and <code>GetObjectOutput</code></td><td><span class="badge-ok">Verified</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>blood-s3</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
