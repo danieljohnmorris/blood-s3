@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>blood-s3 v0.1.0 — Pure-Blood AWS S3, Cloudflare R2 & MinIO Client</title>
   <meta name="description" content="Pure-Blood, zero-FFI S3, Cloudflare R2, and MinIO object storage client with AWS SigV4 signing, presigned URLs, and multipart uploads.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
   <meta property="og:title" content="blood-s3 v0.1.0">
   <meta property="og:description" content="Pure-Blood, zero-FFI S3, Cloudflare R2, and MinIO object storage client with AWS SigV4 signing, presigned URLs, and multipart uploads.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,11 +15,17 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
   <div class="stack-bar">
     <div class="stack-bar-inner">
       <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
       <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/" class="active">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/" class="active">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
       </nav>
     </div>
   </div>
@@ -27,7 +35,7 @@
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="#guarantees">Guarantees</a>
         <a href="https://github.com/danieljohnmorris/blood-s3" class="nav-cta">GitHub</a>
       </nav>
     </div>
@@ -37,8 +45,8 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <h1>S3, Cloudflare R2, and MinIO in pure Blood — zero C/CRT FFI.</h1>
-          <p class="lead">Built directly on Blood's <code>std.crypto</code> (SHA-256, HMAC-SHA256, MD5), <code>pkg/http</code>, and <code>pkg/xml</code>. Verified byte-for-byte against official AWS SigV4 test vectors and unit-testable via <code>http.Client.Stub</code>.</p>
+          <h1>S3, R2, and MinIO in <span class="ink-stamp">pure Blood</span>.</h1>
+          <p class="lead">Built directly on Blood's <code>std.crypto</code> (SHA-256, HMAC-SHA256, MD5), <code>pkg/http</code>, and <code>pkg/xml</code> — zero C/CRT FFI. Verified byte-for-byte against official AWS SigV4 test vectors and unit-testable via <code>http.Client.Stub</code>.</p>
           <div class="hero-actions">
             <div class="install-cmd">
               <span>$ blood pkg add github:danieljohnmorris/blood-s3@v0.1.0</span>
@@ -51,7 +59,7 @@
           <li><span class="ledger-key">SigV4 Vectors</span><span class="ledger-val"><strong>Byte-for-byte match</strong> against official AWS S3 GET Object &amp; Presigned URL KATs</span></li>
           <li><span class="ledger-key">Providers</span><span class="ledger-val"><strong>AWS S3 · Cloudflare R2 · MinIO</strong> · Tigris · Backblaze B2 (HTTPS enforced by default)</span></li>
           <li><span class="ledger-key">Protocol Safety</span><span class="ledger-val"><strong>HTTP 200 embedded <code>&lt;Error&gt;</code></strong> detection · <code>Content-MD5</code> + SHA-256 · <code>Content-Range</code> checks</span></li>
-          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>3× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 6/6 scrubbed tests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 6/6 scrubbed release tests</span></li>
         </ul>
       </div>
     </section>
@@ -88,23 +96,23 @@ let del = s3.delete_objects(cfg, [&quot;old-1.txt&quot;, &quot;old-2.txt&quot;])
         </div>
       </div>
 
-      <h2 id="guarantees">Verified Guarantees</h2>
+      <h2 id="guarantees">Guarantees</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
           </thead>
           <tbody>
-            <tr><td><strong>Object Identity</strong></td><td>Unconditional <code>/</code> separator preserves leading-slash keys (<code>/foo</code> != <code>foo</code>)</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Embedded Error Guard</strong></td><td>Detects AWS HTTP 200 embedded <code>&lt;Error&gt;</code> in <code>CopyObject</code> &amp; <code>CompleteMultipartUpload</code></td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Batch Delete Integrity</strong></td><td>Sends Base64 <code>Content-MD5</code> + <code>x-amz-checksum-sha256</code> and parses <code>&lt;DeleteResult&gt;</code></td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Credential Redaction</strong></td><td>Redacted <code>Show</code> on <code>Credentials</code>, <code>SignedHeaders</code>, and <code>GetObjectOutput</code></td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Object Identity</strong></td><td>Unconditional <code>/</code> separator preserves leading-slash keys (<code>/foo</code> != <code>foo</code>)</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Embedded Error Guard</strong></td><td>Detects AWS HTTP 200 embedded <code>&lt;Error&gt;</code> in <code>CopyObject</code> &amp; <code>CompleteMultipartUpload</code></td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Batch Delete Integrity</strong></td><td>Sends Base64 <code>Content-MD5</code> + <code>x-amz-checksum-sha256</code> and parses <code>&lt;DeleteResult&gt;</code></td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Credential Redaction</strong></td><td>Redacted <code>Show</code> on <code>Credentials</code>, <code>SignedHeaders</code>, and <code>GetObjectOutput</code></td><td><span class="badge-ok">Tested</span></td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="callout">
-        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
       </div>
     </div>
   </main>
