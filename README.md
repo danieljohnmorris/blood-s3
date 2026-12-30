@@ -5,6 +5,7 @@
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Zero FFI](https://img.shields.io/badge/FFI-zero%20C%2FCRT-brightgreen)](./package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/blood-s3.svg)](https://bloodpkg.org/pkg/danieljohnmorris/blood-s3/)
 
 **Pure-Blood S3, Cloudflare R2, and MinIO object storage client (`namespace s3`) for [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).**
 
