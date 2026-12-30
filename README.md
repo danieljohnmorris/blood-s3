@@ -1,6 +1,7 @@
 # blood-s3
 
 [![CI](https://github.com/danieljohnmorris/blood-s3/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-s3/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-blood--s3-dc1f3a)](https://danieljohnmorris.github.io/blood-s3/)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-s3/?utm_source=github&utm_medium=badge)
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Zero FFI](https://img.shields.io/badge/FFI-zero%20C%2FCRT-brightgreen)](./package.blood)
@@ -9,6 +10,8 @@
 **Pure-Blood S3, Cloudflare R2, and MinIO object storage client (`namespace s3`) for [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).**
 
 Built directly on Blood's `std.crypto` (SHA-256 / HMAC-SHA256), `std.enc` (Base64), `pkg/http`, and `pkg/xml` — **zero C/CRT FFI**, deterministic AWS SigV4 signing verified byte-for-byte against official AWS test vectors, and unit-testable via `http.Client.Stub`.
+
+- **Documentation (v0.2.0):** [danieljohnmorris.github.io/blood-s3/](https://danieljohnmorris.github.io/blood-s3/)
 
 ## Features
 
